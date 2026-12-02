@@ -1,0 +1,42 @@
+name: SplitFlick
+options:
+  bundleIdPrefix: io.github.kamedakyosuke
+  deploymentTarget:
+    iOS: "27.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: YW7K3M3Q85
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  SplitFlick:
+    type: application
+    platform: iOS
+    sources: [SplitFlick]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.kamedakyosuke.SplitFlick
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: スプリットフリック
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+  SplitFlickTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [SplitFlickTests]
+    dependencies:
+      - target: SplitFlick
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  SplitFlick:
+    build:
+      targets:
+        SplitFlick: all
+    test:
+      targets: [SplitFlickTests]

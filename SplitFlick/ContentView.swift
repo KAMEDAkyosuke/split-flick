@@ -1,0 +1,335 @@
+import SwiftUI
+
+private enum Palette {
+    static let background = Color(red: 0.08, green: 0.09, blue: 0.11)
+    static let key = Color.white.opacity(0.10)
+    static let accent = Color(red: 0.35, green: 0.55, blue: 1)
+    static let hint = Color(red: 1, green: 0.85, blue: 0.3)
+    static let done = Color(red: 0.45, green: 0.85, blue: 0.55)
+    static let miss = Color(red: 1, green: 0.4, blue: 0.35)
+}
+
+struct ContentView: View {
+    @State private var game = Game()
+
+    var body: some View {
+        GeometryReader { geo in
+            // The pads ignore the safe area and are placed by their distance
+            // from the edges of the screen (PadLayout.edgeMarginMM).
+            let margin = PadLayout.edgeMarginMM * game.pointsPerMM
+            VStack(spacing: 0) {
+                TopPanel(game: game)
+                    .frame(height: geo.size.height * 0.42)
+                    .padding(.horizontal, 8)
+                InputArea(game: game, margin: margin)
+                    .ignoresSafeArea(edges: .horizontal)
+            }
+        }
+        .background(Palette.background.ignoresSafeArea())
+    }
+}
+
+// MARK: - top panel
+
+private struct TopPanel: View {
+    let game: Game
+
+    var body: some View {
+        switch game.phase {
+        case .title: TitleView(game: game)
+        case .countdown:
+            Text("\(game.countdown)")
+                .font(.system(size: 80, weight: .bold, design: .rounded))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .playing: PlayView(game: game)
+        case .result: ResultView(game: game)
+        }
+    }
+}
+
+private struct TitleView: View {
+    @Bindable var game: Game
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 24) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("スプリットフリック練習")
+                    .font(.title2.bold())
+                Text("左手で行を選び、右手でフリック（タップ あ・← い・↑ う・→ え・↓ お）。濁点や小文字は ゛゜ キーで後から付けます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(game.lastTyped.isEmpty ? "ここで試し打ちできます" : game.lastTyped)
+                    .font(.title3.monospaced())
+                    .foregroundStyle(game.lastTyped.isEmpty ? .secondary : .primary)
+                    .padding(.top, 4)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(spacing: 4) {
+                Picker("モード", selection: $game.mode) {
+                    ForEach(GameMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 240)
+                Picker("パッド", selection: $game.device) {
+                    ForEach(PadDevice.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 240)
+                Text(String(format: "パッド %.1fmm 角（%.0fpt）", game.device.padMM,
+                            game.device.padMM * game.pointsPerMM))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 240, alignment: .leading)
+                Toggle("ガイド表示", isOn: $game.guide)
+                    .frame(width: 240)
+                HStack {
+                    Text("ベスト \(game.best(game.mode)) 文字 / 60秒")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("スタート") { game.start() }
+                        .buttonStyle(.borderedProminent)
+                }
+                .frame(width: 240)
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(maxHeight: .infinity)
+    }
+}
+
+private struct PlayView: View {
+    let game: Game
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Button { game.quit() } label: {
+                    Image(systemName: "xmark.circle.fill").font(.title2)
+                }
+                .tint(.secondary)
+                ProgressView(value: game.timeLeft, total: Game.duration)
+                    .tint(game.timeLeft < 10 ? Palette.miss : Palette.accent)
+                Text(String(format: "%2.0f秒", game.timeLeft.rounded(.up)))
+                    .font(.callout.monospacedDigit())
+                    .frame(width: 44)
+                Text("\(game.correct) 文字・\(game.kpm) 打/分・ミス \(game.misses)")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            ReadingView(judge: game.judge, missFlash: game.missFlash)
+            Text("次: \(game.nextPrompt.reading.joined())")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+    }
+}
+
+private struct ReadingView: View {
+    let judge: Judge
+    let missFlash: Int
+    @State private var shake: CGFloat = 0
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(Array(judge.reading.enumerated()), id: \.offset) { i, ch in
+                let current = i == judge.pos
+                Text(current ? (judge.pending ?? ch) : ch)
+                    .font(.system(size: 40, weight: .bold))
+                    .foregroundStyle(i < judge.pos ? Palette.done
+                                     : current && judge.pending != nil ? Palette.hint
+                                     : current ? .white : .white.opacity(0.45))
+                    .padding(.horizontal, 2)
+                    .overlay(alignment: .bottom) {
+                        if current {
+                            Rectangle().fill(Palette.accent).frame(height: 3)
+                        }
+                    }
+            }
+        }
+        .offset(x: shake)
+        .onChange(of: missFlash) {
+            withAnimation(.linear(duration: 0.04).repeatCount(4, autoreverses: true)) { shake = 6 }
+            withAnimation(.linear(duration: 0.04).delay(0.16)) { shake = 0 }
+        }
+    }
+}
+
+private struct ResultView: View {
+    let game: Game
+
+    var body: some View {
+        HStack(spacing: 28) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(game.correct)")
+                        .font(.system(size: 44, weight: .bold, design: .rounded))
+                    Text("文字")
+                    if game.newBest {
+                        Text("ベスト更新！")
+                            .font(.callout.bold())
+                            .foregroundStyle(Palette.hint)
+                    }
+                }
+                Text("\(game.kpm) 打/分・正確さ \(Int((game.accuracy * 100).rounded()))%・\(game.wordsDone) 問・ミス \(game.misses)")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if !game.weakKeys.isEmpty {
+                    Text("苦手: " + game.weakKeys.map { "\($0.0)×\($0.1)" }.joined(separator: "  "))
+                        .font(.callout)
+                        .foregroundStyle(Palette.miss)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(spacing: 10) {
+                Button("もう一度") { game.start() }
+                    .buttonStyle(.borderedProminent)
+                Button("タイトルへ") { game.quit() }
+                    .buttonStyle(.bordered)
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(maxHeight: .infinity)
+    }
+}
+
+// MARK: - input area
+
+private struct InputArea: View {
+    let game: Game
+    /// From each screen edge to its pad.
+    let margin: CGFloat
+
+    var body: some View {
+        GeometryReader { geo in
+            let layout = PadLayout(size: geo.size, device: game.device, pointsPerMM: game.pointsPerMM,
+                                   margin: margin)
+            ZStack(alignment: .topLeading) {
+                PadSurface(side: layout.side)
+                    .position(x: layout.leftPad.midX, y: layout.leftPad.midY)
+                KeypadView(game: game, keypad: layout.keypad.size, pad: layout.side)
+                    .position(x: layout.keypad.midX, y: layout.keypad.midY)
+                PadSurface(side: layout.side)
+                    .position(x: layout.rightPad.midX, y: layout.rightPad.midY)
+                FlickCross(game: game, cell: layout.side / 3)
+                    .position(x: layout.rightPad.midX, y: layout.rightPad.midY)
+                if layout.shrunk {
+                    Text("画面に収まらないため縮小しています")
+                        .font(.caption2)
+                        .foregroundStyle(Palette.miss)
+                        .position(x: geo.size.width / 2, y: geo.size.height - 8)
+                }
+                TouchPad(game: game, margin: margin)
+            }
+        }
+    }
+}
+
+/// The trackpad itself, at its real size.
+private struct PadSurface: View {
+    let side: CGFloat
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: side * 0.08)
+            .fill(Color.white.opacity(0.04))
+            .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+            .frame(width: side, height: side)
+    }
+}
+
+private struct KeyCap: View {
+    let text: String
+    let width: CGFloat
+    let height: CGFloat
+    let fill: Color
+    var outline: Color? = nil
+
+    var body: some View {
+        let s = min(width, height)
+        RoundedRectangle(cornerRadius: s * 0.14)
+            .fill(fill)
+            .overlay {
+                if let outline {
+                    RoundedRectangle(cornerRadius: s * 0.14).strokeBorder(outline, lineWidth: 2)
+                }
+            }
+            .overlay {
+                Text(text)
+                    .font(.system(size: s * (text.count <= 1 ? 0.62 : 0.42), weight: .medium))
+                    .minimumScaleFactor(0.5)
+                    .lineLimit(1)
+                    .foregroundStyle(.white)
+            }
+            .padding(s * 0.05)
+            .frame(width: width, height: height)
+    }
+}
+
+/// The keypad over the middle of the left pad (cells are not square: the
+/// pad's square middle is split into 3 columns and 4 rows).
+private struct KeypadView: View {
+    let game: Game
+    let keypad: CGSize
+    let pad: CGFloat
+
+    var body: some View {
+        let hint = game.hint
+        let w = keypad.width / CGFloat(Kana.cols), h = keypad.height / CGFloat(Kana.rows)
+        VStack(spacing: 0) {
+            ForEach(0..<Kana.rows, id: \.self) { r in
+                HStack(spacing: 0) {
+                    ForEach(0..<Kana.cols, id: \.self) { c in
+                        let pos = KeyPos(row: r, col: c)
+                        KeyCap(text: Kana.keypad[r][c].label, width: w, height: h,
+                               fill: pos == game.key ? Palette.accent : Palette.key,
+                               outline: hint?.0 == pos ? Palette.hint : nil)
+                    }
+                }
+            }
+        }
+        .frame(width: keypad.width, height: keypad.height)
+        .overlay(alignment: .topLeading) {
+            if let t = game.leftTouch {
+                // Where the thumb is on the pad, which may be outside the keypad.
+                let reach = (pad - keypad.width) / 2
+                Circle()
+                    .fill(Palette.hint)
+                    .frame(width: 8, height: 8)
+                    .offset(x: min(max(t.x * keypad.width, -reach), keypad.width + reach) - 4,
+                            y: min(max(t.y * keypad.height, -reach), keypad.height + reach) - 4)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+/// Phone-style cross over the right pad: centre あ, ← い ↑ う → え ↓ お.
+private struct FlickCross: View {
+    let game: Game
+    let cell: CGFloat
+
+    private static let spots: [(Flick, CGFloat, CGFloat)] = [
+        (.tap, 0, 0), (.west, -1, 0), (.north, 0, -1), (.east, 1, 0), (.south, 0, 1),
+    ]
+
+    var body: some View {
+        let chars = game.rowChars
+        let active = game.currentFlick
+        let hint = game.hint.flatMap { $0.0 == game.key ? $0.1 : nil }
+        ZStack {
+            ForEach(Self.spots, id: \.0) { f, dx, dy in
+                KeyCap(text: chars[f.rawValue] ?? "", width: cell, height: cell,
+                       fill: f == active ? Palette.accent : Palette.key,
+                       outline: f == hint ? Palette.hint : nil)
+                    .offset(x: dx * cell, y: dy * cell)
+            }
+        }
+        .frame(width: cell * 3, height: cell * 3)
+    }
+}
