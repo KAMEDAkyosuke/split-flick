@@ -60,23 +60,6 @@ struct Judge {
     }
 }
 
-enum GameMode: String, CaseIterable, Identifiable {
-    case words = "単語"
-    case kana = "ランダムかな"
-    var id: String { rawValue }
-
-    func nextPrompt(after last: Prompt?) -> Prompt {
-        switch self {
-        case .words:
-            var p = Words.all.randomElement()!
-            while p == last { p = Words.all.randomElement()! }
-            return p
-        case .kana:
-            return Words.randomKana()
-        }
-    }
-}
-
 @MainActor
 @Observable
 final class Game {
@@ -92,7 +75,6 @@ final class Game {
 
     // game
     var phase = Phase.title
-    var mode = GameMode.words
     var countdown = 3
     var timeLeft = Game.duration
     var prompt = Prompt("")
@@ -131,8 +113,18 @@ final class Game {
         device = UserDefaults.standard.string(forKey: "device").flatMap(PadDevice.init) ?? .controller
     }
 
-    func best(_ mode: GameMode) -> Int {
-        UserDefaults.standard.integer(forKey: "best.\(mode.rawValue)")
+    // The key is from when there was also a random kana mode.
+    private static let bestKey = "best.単語"
+
+    var best: Int {
+        UserDefaults.standard.integer(forKey: Game.bestKey)
+    }
+
+    /// A word at random, not the same as the last one.
+    private func randomWord(after last: Prompt?) -> Prompt {
+        var p = Words.all.randomElement()!
+        while p == last { p = Words.all.randomElement()! }
+        return p
     }
 
     var kpm: Int {
@@ -163,8 +155,8 @@ final class Game {
         missCounts = [:]
         newBest = false
         timeLeft = Game.duration
-        prompt = mode.nextPrompt(after: nil)
-        nextPrompt = mode.nextPrompt(after: prompt)
+        prompt = randomWord(after: nil)
+        nextPrompt = randomWord(after: prompt)
         judge = Judge(reading: prompt.reading)
         countdown = 3
         phase = .countdown
@@ -196,8 +188,8 @@ final class Game {
 
     private func finish() {
         phase = .result
-        if correct > best(mode) {
-            UserDefaults.standard.set(correct, forKey: "best.\(mode.rawValue)")
+        if correct > best {
+            UserDefaults.standard.set(correct, forKey: Game.bestKey)
             newBest = true
         }
     }
@@ -275,7 +267,7 @@ final class Game {
             if judge.finished {
                 wordsDone += 1
                 prompt = nextPrompt
-                nextPrompt = mode.nextPrompt(after: prompt)
+                nextPrompt = randomWord(after: prompt)
                 judge = Judge(reading: prompt.reading)
             }
         case .pending:

@@ -16,57 +16,42 @@ enum PadDevice: String, CaseIterable, Identifiable {
     }
 }
 
-enum ScreenMetrics {
-    /// Pixels per inch of the screen, looked up from its native resolution
-    /// (there is no API for it). Most current iPhones are 460 ppi.
-    static func ppi(nativeBounds: CGSize) -> CGFloat {
-        let dims = [nativeBounds.width, nativeBounds.height].map { Int($0.rounded()) }.sorted()
-        switch (dims[0], dims[1]) {
-        case (1878, 2670): return 430      // iPhone Duo, inner display
-        case (1080, 2340): return 476      // iPhone mini
-        case (750, 1334): return 326       // iPhone SE (2nd, 3rd generation)
-        default: return 460
-        }
-    }
-
-    static func pointsPerMM(_ screen: UIScreen) -> CGFloat {
-        ppi(nativeBounds: screen.nativeBounds.size) / screen.nativeScale / 25.4
-    }
-}
-
-/// The two trackpads at their real size, at the left and right edges of the
-/// input area. As in split-flick.py, only the middle `leftSpan` of the left
-/// pad is spread over the keypad; touches outside it count as the outermost keys.
-struct PadLayout {
+/// The two trackpads, always at their real size, laid out on the whole
+/// screen (ignoring the safe area). As in split-flick.py, only the middle
+/// `leftSpan` of the left pad is spread over the keypad; touches outside it
+/// count as the outermost keys.
+///
+/// The pads are placed first, near the bottom of the screen; the rest of the
+/// UI gets the room above them.
+struct PadLayout: Equatable {
     static let leftSpan: CGFloat = 0.5
-    /// From the left and right edges of the screen to the pads, ignoring the
-    /// safe area, in millimetres.
+    /// From the left and right edges of the screen to the pads, in millimetres.
     static let edgeMarginMM: CGFloat = 16.5
+    /// From the bottom edge of the screen to the pads, in millimetres.
+    static let bottomMarginMM: CGFloat = 3
 
     let size: CGSize
-    /// From each screen edge to its pad, the same on both sides.
-    let margin: CGFloat
-    /// Side of a pad in points.
+    /// Side of a pad in points: the real size, never made smaller.
     let side: CGFloat
-    /// The real size did not fit and the pads were made smaller.
-    let shrunk: Bool
+    /// From each side edge of the screen to its pad, the same on both sides.
+    let margin: CGFloat
+    /// Top of both pads.
+    let top: CGFloat
 
-    init(size: CGSize, device: PadDevice, pointsPerMM: CGFloat, margin: CGFloat) {
+    init(size: CGSize, device: PadDevice, pointsPerMM: CGFloat) {
         self.size = size
-        self.margin = margin
-        let real = device.padMM * pointsPerMM
-        let room = min(size.height - 16, size.width / 2 - margin - 8)
-        side = max(0, min(real, room))
-        shrunk = real > room + 0.5
+        side = device.padMM * pointsPerMM
+        // Only on a screen too narrow for the margin does it give way.
+        margin = max(0, min(PadLayout.edgeMarginMM * pointsPerMM, size.width / 2 - side - 8))
+        top = max(0, size.height - PadLayout.bottomMarginMM * pointsPerMM - side)
     }
 
     var leftPad: CGRect {
-        CGRect(x: margin, y: (size.height - side) / 2, width: side, height: side)
+        CGRect(x: margin, y: top, width: side, height: side)
     }
 
     var rightPad: CGRect {
-        CGRect(x: size.width - margin - side, y: (size.height - side) / 2,
-               width: side, height: side)
+        CGRect(x: size.width - margin - side, y: top, width: side, height: side)
     }
 
     var keypad: CGRect {
@@ -79,24 +64,25 @@ struct PadLayout {
 /// half flicks. UIKit is used so both thumbs are tracked independently.
 struct TouchPad: UIViewRepresentable {
     let game: Game
-    let margin: CGFloat
+    let layout: PadLayout
 
     func makeUIView(context: Context) -> TouchPadView {
         let v = TouchPadView()
         v.game = game
-        v.margin = margin
+        v.layout = layout
         return v
     }
 
     func updateUIView(_ v: TouchPadView, context: Context) {
         v.game = game
-        v.margin = margin
+        v.layout = layout
     }
 }
 
 final class TouchPadView: UIView {
     var game: Game?
-    var margin: CGFloat = 16
+    /// Where the pads are drawn, in this view's coordinates (the whole screen).
+    var layout: PadLayout?
     private var left: UITouch?
     private var right: UITouch?
 
@@ -121,25 +107,21 @@ final class TouchPadView: UIView {
 
     private func updateScreen() {
         guard let game, let screen = window?.windowScene?.screen else { return }
-        let ppmm = ScreenMetrics.pointsPerMM(screen)
+        let density = ScreenMetrics.density(of: screen)
+        let ppmm = ScreenMetrics.pointsPerMM(density, screen: screen)
         if abs(game.pointsPerMM - ppmm) > 0.001 { game.pointsPerMM = ppmm }
-    }
-
-    private var layout: PadLayout {
-        PadLayout(size: bounds.size, device: game?.device ?? .controller,
-                  pointsPerMM: game?.pointsPerMM ?? 6, margin: margin)
     }
 
     /// Position over the keypad, 0..1 inside it.
     private func keypadPoint(_ t: UITouch) -> CGPoint {
-        let r = layout.keypad
+        guard let r = layout?.keypad, r.width > 0 else { return .zero }
         let p = t.location(in: self)
         return CGPoint(x: (p.x - r.minX) / r.width, y: (p.y - r.minY) / r.height)
     }
 
     /// Position in units of the right pad's side, like the trackpad.
     private func rightPoint(_ t: UITouch) -> CGPoint {
-        let side = max(layout.side, 1)
+        let side = max(layout?.side ?? 1, 1)
         let p = t.location(in: self)
         return CGPoint(x: p.x / side, y: p.y / side)
     }

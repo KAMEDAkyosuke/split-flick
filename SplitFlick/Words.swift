@@ -27,20 +27,4 @@ enum Words {
         "ぽかぽか", "きらきら", "らーめん", "こーひー", "げーむ", "こんとろーらー", "きーぼーど", "にゃーん",
         "けーき", "すーぷ", "かれーらいす", "ちーず", "ぼーる", "めーる", "すまーとふぉん",
     ].map { Prompt($0) }
-
-    /// Kana for the random drill: every kana typed straight from a key,
-    /// plus those made with ゛ and ゜.
-    static let kanaPool: [String] = {
-        var pool = (0..<3).flatMap { r in Kana.keypad[r].flatMap { $0.chars.compactMap { $0 } } }
-            .filter { !"「」".contains($0) }
-        pool += ["わ", "を", "ん"]
-        pool += Kana.voiced.values.filter { $0 != "ゔ" }
-        pool += Kana.semiVoiced.values
-        return pool
-    }()
-
-    static func randomKana(length: Int = 3) -> Prompt {
-        let s = (0..<length).map { _ in kanaPool.randomElement()! }.joined()
-        return Prompt(s)
-    }
 }

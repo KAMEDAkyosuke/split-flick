@@ -58,3 +58,57 @@ final class JudgeTests: XCTestCase {
         XCTAssertEqual(j.input("か"), .advanced)
     }
 }
+
+final class ScreenMetricsTests: XCTestCase {
+    func testKnownModel() {
+        let d = ScreenMetrics.density(model: "iPhone12,1", pixels: CGSize(width: 828, height: 1792))
+        XCTAssertEqual(d.ppi, 326)
+        XCTAssertEqual(d.source, "iPhone 11")
+        XCTAssertFalse(d.assumed)
+    }
+
+    func testDuoPicksTheDisplayInUse() {
+        let inner = ScreenMetrics.density(model: "iPhone19,4", pixels: CGSize(width: 1878, height: 2670))
+        let outer = ScreenMetrics.density(model: "iPhone19,4", pixels: CGSize(width: 2034, height: 1398))
+        XCTAssertEqual(inner.ppi, 430)
+        XCTAssertEqual(outer.ppi, 460)
+        XCTAssertEqual(outer.source, "iPhone Duo（外側画面）")
+    }
+
+    func testUnknownModelFallsBackToResolution() {
+        let d = ScreenMetrics.density(model: "iPhone99,1", pixels: CGSize(width: 1080, height: 2340))
+        XCTAssertEqual(d.ppi, 476)
+        XCTAssertTrue(d.assumed)
+    }
+
+    func testUnknownEverything() {
+        let d = ScreenMetrics.density(model: nil, pixels: CGSize(width: 1000, height: 2000))
+        XCTAssertEqual(d.ppi, ScreenMetrics.fallbackPPI)
+        XCTAssertTrue(d.assumed)
+    }
+
+    func testThisSimulatorIsKnown() throws {
+        let id = try XCTUnwrap(ScreenMetrics.modelIdentifier)
+        XCTAssertNotNil(ScreenMetrics.models[id], id)
+    }
+}
+
+final class PadLayoutTests: XCTestCase {
+    func testPadsAreAlwaysRealSize() {
+        let ppmm: CGFloat = 460 / 3 / 25.4
+        for (w, h): (CGFloat, CGFloat) in [(667, 375), (844, 390), (874, 402), (956, 440)] {
+            let l = PadLayout(size: CGSize(width: w, height: h), device: .controller, pointsPerMM: ppmm)
+            XCTAssertEqual(l.side, 34.5 * ppmm, accuracy: 0.001)
+            XCTAssertGreaterThanOrEqual(l.leftPad.minX, 0)
+            XCTAssertLessThanOrEqual(l.rightPad.maxX, w)
+            XCTAssertLessThan(l.leftPad.maxX, l.rightPad.minX)
+            XCTAssertGreaterThanOrEqual(l.top, 0)
+        }
+    }
+
+    func testDuoInnerDisplayAsTheSimulatorReportsIt() {
+        let d = ScreenMetrics.density(model: "iPhone19,4", pixels: CGSize(width: 2853, height: 2007))
+        XCTAssertEqual(d.source, "iPhone Duo（内側画面）")
+        XCTAssertFalse(d.assumed)
+    }
+}

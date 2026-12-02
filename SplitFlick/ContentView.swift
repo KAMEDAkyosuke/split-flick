@@ -10,23 +10,44 @@ private enum Palette {
 }
 
 struct ContentView: View {
+    /// The least height the top panel needs: the title screen's settings,
+    /// or the word being typed.
+    static func minPanelHeight(_ phase: Game.Phase) -> CGFloat {
+        switch phase {
+        case .title, .result: return 136
+        case .countdown, .playing: return 120
+        }
+    }
+
     @State private var game = Game()
 
     var body: some View {
         GeometryReader { geo in
-            // The pads ignore the safe area and are placed by their distance
-            // from the edges of the screen (PadLayout.edgeMarginMM).
-            let margin = PadLayout.edgeMarginMM * game.pointsPerMM
+            let insets = geo.safeAreaInsets
+            // The pads come first: at their real size on the whole screen,
+            // ignoring the safe area, behind everything else.
+            let layout = PadLayout(
+                size: CGSize(width: geo.size.width + insets.leading + insets.trailing,
+                             height: geo.size.height + insets.top + insets.bottom),
+                device: game.device, pointsPerMM: game.pointsPerMM)
+            // The top panel gets the room above the pads; on a screen too low
+            // for that it takes what it needs and the pads go translucent
+            // under it.
+            let room = layout.top - insets.top
+            let panelHeight = max(room, ContentView.minPanelHeight(game.phase))
             VStack(spacing: 0) {
                 // The countdown and the word being typed are centred on the
                 // whole screen, like the pads, ignoring the safe area.
                 let fullWidth = game.phase == .countdown || game.phase == .playing
-                TopPanel(game: game, margin: margin)
-                    .frame(height: geo.size.height * 0.42)
+                TopPanel(game: game, margin: layout.margin)
+                    .frame(height: panelHeight)
                     .padding(.horizontal, fullWidth ? 0 : 8)
                     .ignoresSafeArea(edges: fullWidth ? .horizontal : [])
-                InputArea(game: game, margin: margin)
-                    .ignoresSafeArea(edges: .horizontal)
+                Spacer(minLength: 0)
+            }
+            .background {
+                PadsLayer(game: game, layout: layout, translucent: panelHeight > room + 0.5)
+                    .ignoresSafeArea()
             }
         }
         .background(Palette.background.ignoresSafeArea())
@@ -47,6 +68,7 @@ private struct TopPanel: View {
             Text("\(game.countdown)")
                 .font(.system(size: 80, weight: .bold, design: .rounded))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
         case .playing: PlayView(game: game, margin: margin)
         case .result: ResultView(game: game)
         }
@@ -71,27 +93,18 @@ private struct TitleView: View {
                     .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .allowsHitTesting(false)
 
-            VStack(spacing: 4) {
-                Picker("モード", selection: $game.mode) {
-                    ForEach(GameMode.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 240)
+            VStack(spacing: 12) {
                 Picker("パッド", selection: $game.device) {
                     ForEach(PadDevice.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 240)
-                Text(String(format: "パッド %.1fmm 角（%.0fpt）", game.device.padMM,
-                            game.device.padMM * game.pointsPerMM))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 240, alignment: .leading)
                 Toggle("ガイド表示", isOn: $game.guide)
                     .frame(width: 240)
                 HStack {
-                    Text("ベスト \(game.best(game.mode)) 文字 / 60秒")
+                    Text("ベスト \(game.best) 文字 / 60秒")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -117,21 +130,27 @@ private struct PlayView: View {
                     Image(systemName: "xmark.circle.fill").font(.title2)
                 }
                 .tint(.secondary)
-                ProgressView(value: game.timeLeft, total: Game.duration)
-                    .tint(game.timeLeft < 10 ? Palette.miss : Palette.accent)
-                Text(String(format: "%2.0f秒", game.timeLeft.rounded(.up)))
-                    .font(.callout.monospacedDigit())
-                    .frame(width: 44)
-                Text("\(game.correct) 文字・\(game.kpm) 打/分・ミス \(game.misses)")
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                Group {
+                    ProgressView(value: game.timeLeft, total: Game.duration)
+                        .tint(game.timeLeft < 10 ? Palette.miss : Palette.accent)
+                    Text(String(format: "%2.0f秒", game.timeLeft.rounded(.up)))
+                        .font(.callout.monospacedDigit())
+                        .frame(width: 44)
+                    Text("\(game.correct) 文字・\(game.kpm) 打/分・ミス \(game.misses)")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .allowsHitTesting(false)
             }
             .padding(.horizontal, margin)       // lined up with the pads
             Spacer(minLength: 0)
-            ReadingView(judge: game.judge, missFlash: game.missFlash)
-            Text("次: \(game.nextPrompt.reading.joined())")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Group {
+                ReadingView(judge: game.judge, missFlash: game.missFlash)
+                Text("次: \(game.nextPrompt.reading.joined())")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .allowsHitTesting(false)
             Spacer(minLength: 0)
         }
         .padding(.top, 8)
@@ -194,6 +213,7 @@ private struct ResultView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .allowsHitTesting(false)
             VStack(spacing: 10) {
                 Button("もう一度") { game.start() }
                     .buttonStyle(.borderedProminent)
@@ -208,16 +228,17 @@ private struct ResultView: View {
 
 // MARK: - input area
 
-private struct InputArea: View {
+/// The pads and their touch input, on the whole screen, under the top panel.
+/// Touches on the top panel's controls go to them; anywhere else (also over
+/// its text) they reach the pads.
+private struct PadsLayer: View {
     let game: Game
-    /// From each screen edge to its pad.
-    let margin: CGFloat
+    let layout: PadLayout
+    let translucent: Bool
 
     var body: some View {
-        GeometryReader { geo in
-            let layout = PadLayout(size: geo.size, device: game.device, pointsPerMM: game.pointsPerMM,
-                                   margin: margin)
-            ZStack(alignment: .topLeading) {
+        ZStack(alignment: .topLeading) {
+            Group {
                 PadSurface(side: layout.side)
                     .position(x: layout.leftPad.midX, y: layout.leftPad.midY)
                 KeypadView(game: game, keypad: layout.keypad.size, pad: layout.side)
@@ -226,15 +247,12 @@ private struct InputArea: View {
                     .position(x: layout.rightPad.midX, y: layout.rightPad.midY)
                 FlickCross(game: game, cell: layout.side / 3)
                     .position(x: layout.rightPad.midX, y: layout.rightPad.midY)
-                if layout.shrunk {
-                    Text("画面に収まらないため縮小しています")
-                        .font(.caption2)
-                        .foregroundStyle(Palette.miss)
-                        .position(x: geo.size.width / 2, y: geo.size.height - 8)
-                }
-                TouchPad(game: game, margin: margin)
             }
+            .opacity(translucent ? 0.45 : 1)
+            .allowsHitTesting(false)
+            TouchPad(game: game, layout: layout)
         }
+        .frame(width: layout.size.width, height: layout.size.height)
     }
 }
 
