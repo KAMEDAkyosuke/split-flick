@@ -18,9 +18,13 @@ struct ContentView: View {
             // from the edges of the screen (PadLayout.edgeMarginMM).
             let margin = PadLayout.edgeMarginMM * game.pointsPerMM
             VStack(spacing: 0) {
-                TopPanel(game: game)
+                // The countdown and the word being typed are centred on the
+                // whole screen, like the pads, ignoring the safe area.
+                let fullWidth = game.phase == .countdown || game.phase == .playing
+                TopPanel(game: game, margin: margin)
                     .frame(height: geo.size.height * 0.42)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, fullWidth ? 0 : 8)
+                    .ignoresSafeArea(edges: fullWidth ? .horizontal : [])
                 InputArea(game: game, margin: margin)
                     .ignoresSafeArea(edges: .horizontal)
             }
@@ -33,6 +37,8 @@ struct ContentView: View {
 
 private struct TopPanel: View {
     let game: Game
+    /// From each screen edge to its pad (used while playing).
+    let margin: CGFloat
 
     var body: some View {
         switch game.phase {
@@ -41,7 +47,7 @@ private struct TopPanel: View {
             Text("\(game.countdown)")
                 .font(.system(size: 80, weight: .bold, design: .rounded))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        case .playing: PlayView(game: game)
+        case .playing: PlayView(game: game, margin: margin)
         case .result: ResultView(game: game)
         }
     }
@@ -102,6 +108,7 @@ private struct TitleView: View {
 
 private struct PlayView: View {
     let game: Game
+    let margin: CGFloat
 
     var body: some View {
         VStack(spacing: 6) {
@@ -119,6 +126,7 @@ private struct PlayView: View {
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
+            .padding(.horizontal, margin)       // lined up with the pads
             Spacer(minLength: 0)
             ReadingView(judge: game.judge, missFlash: game.missFlash)
             Text("次: \(game.nextPrompt.reading.joined())")
@@ -126,7 +134,6 @@ private struct PlayView: View {
                 .foregroundStyle(.secondary)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16)
         .padding(.top, 8)
     }
 }
