@@ -10,9 +10,12 @@ private enum Palette {
 }
 
 struct ContentView: View {
-    /// The least height the top panel needs: the title screen's settings,
-    /// or the word being typed.
-    static func minPanelHeight(_ phase: Game.Phase) -> CGFloat {
+    /// From the top of the screen (its safe area) to the top panel.
+    static let panelTopMargin: CGFloat = 16
+
+    /// Height of the top panel: the title screen's settings, or the word
+    /// being typed.
+    static func panelHeight(_ phase: Game.Phase) -> CGFloat {
         switch phase {
         case .title, .result: return 136
         case .countdown, .playing: return 120
@@ -30,23 +33,24 @@ struct ContentView: View {
                 size: CGSize(width: geo.size.width + insets.leading + insets.trailing,
                              height: geo.size.height + insets.top + insets.bottom),
                 device: game.device, pointsPerMM: game.pointsPerMM)
-            // The top panel gets the room above the pads; on a screen too low
-            // for that it takes what it needs and the pads go translucent
-            // under it.
-            let room = layout.top - insets.top
-            let panelHeight = max(room, ContentView.minPanelHeight(game.phase))
+            // The top panel is fixed to the top of the screen and the pads to
+            // its bottom and sides, so switching pad sizes moves only the pads.
+            // On a screen too low for both, the pads go translucent under it.
+            let panelHeight = ContentView.panelHeight(game.phase)
+            let panelBottom = insets.top + ContentView.panelTopMargin + panelHeight
             VStack(spacing: 0) {
                 // The countdown and the word being typed are centred on the
                 // whole screen, like the pads, ignoring the safe area.
                 let fullWidth = game.phase == .countdown || game.phase == .playing
                 TopPanel(game: game, margin: layout.margin)
                     .frame(height: panelHeight)
+                    .padding(.top, ContentView.panelTopMargin)
                     .padding(.horizontal, fullWidth ? 0 : 8)
                     .ignoresSafeArea(edges: fullWidth ? .horizontal : [])
                 Spacer(minLength: 0)
             }
             .background {
-                PadsLayer(game: game, layout: layout, translucent: panelHeight > room + 0.5)
+                PadsLayer(game: game, layout: layout, translucent: panelBottom > layout.top + 0.5)
                     .ignoresSafeArea()
             }
         }
