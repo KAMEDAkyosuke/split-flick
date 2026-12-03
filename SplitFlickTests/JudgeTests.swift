@@ -112,3 +112,83 @@ final class PadLayoutTests: XCTestCase {
         XCTAssertFalse(d.assumed)
     }
 }
+
+final class PhraseFilterTests: XCTestCase {
+    func testAccepts() {
+        XCTAssertNil(PhraseFilter.check(reading: "みしっくでた", display: "ミシック出た"))
+        XCTAssertNil(PhraseFilter.check(reading: "へるたいど", display: "ヘルタイド"))
+        XCTAssertNil(PhraseFilter.check(reading: "でぃあぶろ", display: "Diablo IV"))
+        XCTAssertNil(PhraseFilter.check(reading: "よろしく", display: nil))
+    }
+
+    func testRejects() {
+        XCTAssertEqual(PhraseFilter.check(reading: "あ", display: nil), .length)
+        XCTAssertEqual(PhraseFilter.check(reading: "ゲーム", display: nil), .untypeable)
+        XCTAssertEqual(PhraseFilter.check(reading: "ーー", display: nil), .untypeable)
+        XCTAssertEqual(PhraseFilter.check(reading: "わーーーーい", display: nil), .repeated)
+        XCTAssertEqual(PhraseFilter.check(reading: "はやくしね", display: nil), .blocked)
+        XCTAssertEqual(PhraseFilter.check(reading: "かす", display: nil), .blocked)
+        XCTAssertNil(PhraseFilter.check(reading: "かすたむ", display: "カスタム"))
+        XCTAssertEqual(PhraseFilter.check(reading: "ざんねん", display: "雑魚乙"), .blocked)
+        XCTAssertEqual(PhraseFilter.check(reading: "ないす", display: "ナイス😀"), .display)
+        XCTAssertEqual(PhraseFilter.check(reading: "ないす", display: "ナイスです"), .mismatch)
+        XCTAssertEqual(PhraseFilter.check(reading: "みしっくでた", display: "レジェ出た"), .mismatch)
+    }
+
+    func testBuiltInWordsPass() {
+        for w in Words.all {
+            XCTAssertNil(PhraseFilter.check(reading: w.reading.joined(), display: w.display), w.reading.joined())
+        }
+    }
+}
+
+final class PhraseFilterLengthTests: XCTestCase {
+    func testReadingUpTo20() {
+        XCTAssertNil(PhraseFilter.check(reading: "ないすどろっぷをげっとしました", display: "ナイスドロップをゲットしました"))
+        XCTAssertNil(PhraseFilter.check(reading: String(repeating: "あい", count: 10), display: nil))
+        XCTAssertEqual(PhraseFilter.check(reading: String(repeating: "あい", count: 10) + "う", display: nil), .length)
+    }
+}
+
+final class ReadingTests: XCTestCase {
+    func testReadings() {
+        XCTAssertEqual(Reading.of("ミシック出た"), "みしっくでた")
+        XCTAssertEqual(Reading.of("ワールドボス"), "わーるどぼす")
+        XCTAssertEqual(Reading.of("離席します"), "りせきします")
+        XCTAssertEqual(Reading.of("オンラインで迷子、助けて"), "おんらいんでまいごたすけて")
+        XCTAssertEqual(Reading.of("ちょっと待って、サーバー落ちてるよ"), "ちょっとまってさーばーおちてるよ")
+        XCTAssertNil(Reading.of("Diablo IVでボスを倒したよ"))
+    }
+}
+
+final class HiraganaTests: XCTestCase {
+    func testKeepsLongVowel() {
+        XCTAssertEqual(Reading.hiragana("ワールドボス"), "わーるどぼす")
+        XCTAssertEqual(Reading.hiragana("ヴァ出た"), "ゔぁ出た")
+        XCTAssertNil(PhraseFilter.check(reading: "わーるどぼす", display: "ワールドボス"))
+    }
+}
+
+final class DescriptionTests: XCTestCase {
+    func testDescriptionsAreRejected() {
+        XCTAssertEqual(PhraseFilter.check(reading: "ないすどろっぷのちゃっと", display: "ナイスドロップのチャット"), .description)
+        XCTAssertEqual(PhraseFilter.check(reading: "おんらいんげーむのちゃっと", display: "オンラインゲームのチャット"), .description)
+        XCTAssertEqual(PhraseFilter.check(reading: "げんていあいてむのわだい", display: "限定アイテムの話題"), .description)
+        XCTAssertEqual(PhraseFilter.check(reading: "おだいでのかいわ", display: "お題での会話"), .description)
+        XCTAssertNil(PhraseFilter.check(reading: "ちゃっとでほうこくします", display: "チャットで報告します"))
+        XCTAssertNil(PhraseFilter.check(reading: "ぱらごんでちょうせいちゅう", display: "パラゴンで調整中"))
+    }
+}
+
+final class BlockedAtWordStartTests: XCTestCase {
+    func testAcrossWordsIsFine() {
+        XCTAssertNil(PhraseFilter.check(reading: "みしっくそうび", display: "ミシック装備"))
+    }
+
+    func testAtWordStartIsBlocked() {
+        XCTAssertEqual(PhraseFilter.check(reading: "くそげーだね", display: "くそげーだね"), .blocked)
+        XCTAssertEqual(PhraseFilter.check(reading: "はやくしね", display: "はやくしね"), .blocked)
+        XCTAssertEqual(PhraseFilter.check(reading: "はやくしね", display: nil), .blocked)
+        XCTAssertEqual(PhraseFilter.check(reading: "かす", display: "カス"), .blocked)
+    }
+}

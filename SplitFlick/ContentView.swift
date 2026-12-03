@@ -85,12 +85,24 @@ private struct TitleView: View {
     var body: some View {
         HStack(alignment: .center, spacing: 24) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("スプリットフリック練習")
-                    .font(.title2.bold())
-                Text("左手で行を選び、右手でフリック（タップ あ・← い・↑ う・→ え・↓ お）。濁点や小文字は ゛゜ キーで後から付けます。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("スプリットフリック練習")
+                        .font(.title2.bold())
+                    Text("ベスト \(game.best) 文字 / 60秒")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let message = game.aiMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(Palette.miss)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("左手で行を選び、右手でフリック（タップ あ・← い・↑ う・→ え・↓ お）。濁点や小文字は ゛゜ キーで後から付けます。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text(game.lastTyped.isEmpty ? "ここで試し打ちできます" : game.lastTyped)
                     .font(.title3.monospaced())
                     .foregroundStyle(game.lastTyped.isEmpty ? .secondary : .primary)
@@ -104,19 +116,34 @@ private struct TitleView: View {
                     ForEach(PadDevice.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 240)
-                Toggle("ガイド表示", isOn: $game.guide)
-                    .frame(width: 240)
-                HStack {
-                    Text("ベスト \(game.best) 文字 / 60秒")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("スタート") { game.start() }
-                        .buttonStyle(.borderedProminent)
+                HStack(spacing: 16) {
+                    Toggle("ガイド", isOn: $game.guide)
+                    Toggle("AI 例文", isOn: $game.aiWords)
                 }
-                .frame(width: 240)
+                HStack {
+                    if game.aiWords {
+                        TextField("お題", text: $game.theme)
+                            .textFieldStyle(.roundedBorder)
+                            .submitLabel(.done)
+                    } else {
+                        Spacer()
+                    }
+                    if game.preparing {
+                        Button { game.quit() } label: {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                Text("生成中 \(game.preparedCount)/\(WordGenerator.count)")
+                                    .monospacedDigit()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("スタート") { game.start() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
             }
+            .frame(width: 300)
         }
         .padding(.horizontal, 16)
         .frame(maxHeight: .infinity)
@@ -150,9 +177,14 @@ private struct PlayView: View {
             Spacer(minLength: 0)
             Group {
                 ReadingView(judge: game.judge, missFlash: game.missFlash)
-                Text("次: \(game.nextPrompt.reading.joined())")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 16) {
+                    if let display = game.prompt.display {
+                        Text(display)
+                    }
+                    Text("次: \(game.nextPrompt.reading.joined())")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption)
             }
             .allowsHitTesting(false)
             Spacer(minLength: 0)
@@ -166,12 +198,18 @@ private struct ReadingView: View {
     let missFlash: Int
     @State private var shake: CGFloat = 0
 
+    /// Words up to 14 characters are shown at 40 pt; longer ones (up to 20)
+    /// are made smaller so they stay on one line.
+    private var fontSize: CGFloat {
+        40 * min(1, 14 / CGFloat(max(judge.reading.count, 1)))
+    }
+
     var body: some View {
         HStack(spacing: 2) {
             ForEach(Array(judge.reading.enumerated()), id: \.offset) { i, ch in
                 let current = i == judge.pos
                 Text(current ? (judge.pending ?? ch) : ch)
-                    .font(.system(size: 40, weight: .bold))
+                    .font(.system(size: fontSize, weight: .bold))
                     .foregroundStyle(i < judge.pos ? Palette.done
                                      : current && judge.pending != nil ? Palette.hint
                                      : current ? .white : .white.opacity(0.45))

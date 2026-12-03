@@ -92,6 +92,18 @@ final class Game {
     var device: PadDevice {
         didSet { UserDefaults.standard.set(device.rawValue, forKey: "device") }
     }
+    /// Make the words with the on-device model, about `theme`.
+    var aiWords: Bool {
+        didSet { UserDefaults.standard.set(aiWords, forKey: "aiWords") }
+    }
+    var theme: String {
+        didSet { UserDefaults.standard.set(theme, forKey: "theme") }
+    }
+    /// Making the words before the countdown, and how many are made.
+    var preparing = false
+    var preparedCount = 0
+    /// Why the generated words are not used, shown on the title screen.
+    var aiMessage: String?
     /// Points per millimetre on the current screen (set by the touch view).
     var pointsPerMM: CGFloat = 460 / 3 / 25.4
 
@@ -104,6 +116,10 @@ final class Game {
 
     private var startDate = Date()
     private var loop: Task<Void, Never>?
+    private var generation: Task<Void, Never>?
+    /// The words of this game, and those already given.
+    private var pool = Words.all
+    private var used = Set<Prompt>()
     private let selection = UISelectionFeedbackGenerator()
     private let tapFeedback = UIImpactFeedbackGenerator(style: .light)
     private let missFeedback = UIImpactFeedbackGenerator(style: .rigid)
@@ -111,6 +127,8 @@ final class Game {
     init() {
         guide = UserDefaults.standard.object(forKey: "guide") as? Bool ?? true
         device = UserDefaults.standard.string(forKey: "device").flatMap(PadDevice.init) ?? .controller
+        aiWords = UserDefaults.standard.bool(forKey: "aiWords")
+        theme = UserDefaults.standard.string(forKey: "theme") ?? "Diablo IV"
     }
 
     // The key is from when there was also a random kana mode.
@@ -120,10 +138,13 @@ final class Game {
         UserDefaults.standard.integer(forKey: Game.bestKey)
     }
 
-    /// A word at random, not the same as the last one.
+    /// A word at random from the pool, one not given yet if there is one,
+    /// and never the same as the last one.
     private func randomWord(after last: Prompt?) -> Prompt {
-        var p = Words.all.randomElement()!
-        while p == last { p = Words.all.randomElement()! }
+        let fresh = pool.filter { !used.contains($0) && $0 != last }
+        let others = fresh.isEmpty ? pool.filter { $0 != last } : fresh
+        let p = others.randomElement() ?? pool.first ?? Prompt("あ")
+        used.insert(p)
         return p
     }
 
@@ -147,8 +168,52 @@ final class Game {
 
     // MARK: flow
 
+    /// Start a game, first making the words when `aiWords` is on: the
+    /// countdown starts when all of them are made.
     func start() {
         loop?.cancel()
+        generation?.cancel()
+        aiMessage = nil
+        guard aiWords else {
+            pool = Words.all
+            begin()
+            return
+        }
+        if let reason = WordGenerator.unavailableReason {
+            aiMessage = reason + "。定番の単語を使います"
+            pool = Words.all
+            begin()
+            return
+        }
+        let theme = theme.trimmingCharacters(in: .whitespaces)
+        preparing = true
+        preparedCount = 0
+        generation = Task { [weak self] in
+            var words: [Prompt] = []
+            do {
+                words = try await WordGenerator.generate(theme: theme.isEmpty ? "Diablo IV" : theme) { n in
+                    self?.preparedCount = n
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.aiMessage = "例文を作れませんでした（\(error.localizedDescription)）"
+            }
+            guard let self, !Task.isCancelled, self.preparing else { return }
+            if words.count < Game.minimumWords {
+                words += Words.all
+                self.aiMessage = self.aiMessage ?? "例文が足りないので定番の単語も使います"
+            }
+            self.pool = words
+            self.preparing = false
+            self.begin()
+        }
+    }
+
+    /// With fewer generated words than this, the built-in ones are added.
+    static let minimumWords = 3
+
+    private func begin() {
+        used = []
         correct = 0
         misses = 0
         wordsDone = 0
@@ -183,10 +248,13 @@ final class Game {
 
     func quit() {
         loop?.cancel()
+        generation?.cancel()
+        preparing = false
         phase = .title
     }
 
     private func finish() {
+        generation?.cancel()
         phase = .result
         if correct > best {
             UserDefaults.standard.set(correct, forKey: Game.bestKey)
