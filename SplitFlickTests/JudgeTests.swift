@@ -29,6 +29,66 @@ final class KanaTests: XCTestCase {
     }
 }
 
+final class InputModeTests: XCTestCase {
+    func testEveryModesWordsAreTypeableOnItsKeypad() {
+        for mode in InputMode.allCases {
+            XCTAssertFalse(Words.of(mode).isEmpty)
+            for w in Words.of(mode) {
+                XCTAssertTrue(Prompt.typeable(w.reading.joined(), in: mode), "\(w.reading.joined()) in \(mode)")
+            }
+        }
+    }
+
+    func testCase() {
+        XCTAssertEqual(Kana.modify("a", Kana.caseAction), "A")
+        XCTAssertEqual(Kana.modify("A", Kana.caseAction), "a")
+        XCTAssertEqual(Kana.modify("1", Kana.caseAction), "1")
+        XCTAssertEqual(Kana.modify("か", Kana.caseAction), "か")
+        XCTAssertEqual(Kana.base("D"), "d")
+        XCTAssertEqual(Kana.locate("c", in: .alpha)?.1, .north)
+        XCTAssertNil(Kana.locate("c"))
+        XCTAssertEqual(Kana.locate("%", in: .symbol)?.0, KeyPos(row: 0, col: 1))
+    }
+
+    func testCapitalNeedsTheCaseKey() {
+        var j = Judge(reading: ["D", "4"], mode: .alpha)
+        XCTAssertEqual(j.hint?.0, KeyPos(row: 0, col: 2))    // def
+        XCTAssertEqual(j.input("d"), .pending)
+        XCTAssertEqual(j.hint?.0, Kana.modifierKey)          // a/A
+        XCTAssertEqual(j.hint?.1, .tap)
+        XCTAssertEqual(j.input(Kana.caseAction), .advanced)
+        XCTAssertEqual(j.hint?.0, KeyPos(row: 1, col: 0))    // ghi4
+        XCTAssertEqual(j.input("4"), .advanced)
+        XCTAssertTrue(j.finished)
+    }
+}
+
+@MainActor
+final class GameModeTests: XCTestCase {
+    func testStartGivesTheModesWords() {
+        let defaults = UserDefaults.standard
+        let saved = ["mode", "aiWords"].map { ($0, defaults.object(forKey: $0)) }
+        defer { for (k, v) in saved { defaults.set(v, forKey: k) } }
+
+        let game = Game()
+        game.aiWords = true                  // only for kana
+        for mode in [InputMode.alpha, .symbol] {
+            game.mode = mode
+            game.start()
+            XCTAssertFalse(game.preparing)
+            XCTAssertTrue(Words.of(mode).contains(game.prompt), "\(game.prompt.reading.joined()) in \(mode)")
+            XCTAssertTrue(Words.of(mode).contains(game.nextPrompt))
+            XCTAssertEqual(game.judge.mode, mode)
+            game.quit()
+        }
+        game.aiWords = false
+        game.mode = .kana
+        game.start()
+        XCTAssertTrue(Words.all.contains(game.prompt))
+        game.quit()
+    }
+}
+
 final class JudgeTests: XCTestCase {
     func testPlainAndModified() {
         var j = Judge(reading: "がっこう".map { String($0) })

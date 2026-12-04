@@ -2,8 +2,9 @@ import Foundation
 import Observation
 import UIKit
 
-/// Judges typed kana against a prompt. A character typed without its ゛ ゜ or
-/// 小 (か for が) is held as `pending` until the modifier makes it right.
+/// Judges typed characters against a prompt. A character typed without its
+/// ゛ ゜ 小 or upper case (か for が, a for A) is held as `pending` until the
+/// modifier makes it right.
 struct Judge {
     enum Result: Equatable {
         case advanced       // the expected character is done
@@ -12,6 +13,8 @@ struct Judge {
     }
 
     var reading: [String]
+    /// The keypad the hint points at.
+    var mode = InputMode.kana
     var pos = 0
     var pending: String?
 
@@ -48,7 +51,7 @@ struct Judge {
     var hint: (KeyPos, Flick)? {
         guard let exp = expected else { return nil }
         if let p = pending {
-            let modifiers = Kana.key(Kana.modifierKey).chars
+            let modifiers = mode.key(Kana.modifierKey).chars
             for (i, how) in modifiers.enumerated() {
                 if let how, Kana.actions.contains(how), Kana.modify(p, how) == exp {
                     return (Kana.modifierKey, Flick(rawValue: i)!)
@@ -56,7 +59,7 @@ struct Judge {
             }
             return nil
         }
-        return Kana.locate(exp) ?? Kana.locate(Kana.base(exp))
+        return Kana.locate(exp, in: mode) ?? Kana.locate(Kana.base(exp), in: mode)
     }
 }
 
@@ -99,6 +102,15 @@ final class Game {
     var theme: String {
         didSet { UserDefaults.standard.set(theme, forKey: "theme") }
     }
+    /// The keypad, and the words practised with it.
+    var mode: InputMode {
+        didSet {
+            UserDefaults.standard.set(mode.rawValue, forKey: "mode")
+            lastTyped = ""
+        }
+    }
+    /// The generated words are only for kana.
+    var usesAI: Bool { aiWords && mode == .kana }
     /// Making the words before the countdown, and how many are made.
     var preparing = false
     var preparedCount = 0
@@ -129,13 +141,17 @@ final class Game {
         device = UserDefaults.standard.string(forKey: "device").flatMap(PadDevice.init) ?? .controller
         aiWords = UserDefaults.standard.bool(forKey: "aiWords")
         theme = UserDefaults.standard.string(forKey: "theme") ?? "Diablo IV"
+        mode = UserDefaults.standard.string(forKey: "mode").flatMap(InputMode.init) ?? .kana
     }
 
-    // The key is from when there was also a random kana mode.
-    private static let bestKey = "best.単語"
+    /// The best score of each mode. The kana key is from when there was
+    /// also a random kana mode.
+    private var bestKey: String {
+        mode == .kana ? "best.単語" : "best.\(mode.rawValue)"
+    }
 
     var best: Int {
-        UserDefaults.standard.integer(forKey: Game.bestKey)
+        UserDefaults.standard.integer(forKey: bestKey)
     }
 
     /// A word at random from the pool, one not given yet if there is one,
@@ -174,8 +190,8 @@ final class Game {
         loop?.cancel()
         generation?.cancel()
         aiMessage = nil
-        guard aiWords else {
-            pool = Words.all
+        guard usesAI else {
+            pool = Words.of(mode)
             begin()
             return
         }
@@ -222,7 +238,7 @@ final class Game {
         timeLeft = Game.duration
         prompt = randomWord(after: nil)
         nextPrompt = randomWord(after: prompt)
-        judge = Judge(reading: prompt.reading)
+        judge = Judge(reading: prompt.reading, mode: mode)
         countdown = 3
         phase = .countdown
         loop = Task { [weak self] in
@@ -257,14 +273,14 @@ final class Game {
         generation?.cancel()
         phase = .result
         if correct > best {
-            UserDefaults.standard.set(correct, forKey: Game.bestKey)
+            UserDefaults.standard.set(correct, forKey: bestKey)
             newBest = true
         }
     }
 
     // MARK: input
 
-    var rowChars: [String?] { Kana.key(key).chars }
+    var rowChars: [String?] { mode.key(key).chars }
 
     /// Left thumb on the keypad (nil when lifted; the key stays chosen).
     func leftMoved(to p: CGPoint?) {
@@ -336,7 +352,7 @@ final class Game {
                 wordsDone += 1
                 prompt = nextPrompt
                 nextPrompt = randomWord(after: prompt)
-                judge = Judge(reading: prompt.reading)
+                judge = Judge(reading: prompt.reading, mode: mode)
             }
         case .pending:
             tapFeedback.impactOccurred(intensity: 0.6)

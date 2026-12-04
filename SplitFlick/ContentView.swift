@@ -82,6 +82,17 @@ private struct TopPanel: View {
 private struct TitleView: View {
     @Bindable var game: Game
 
+    private var description: String {
+        switch game.mode {
+        case .kana:
+            return "左手で行を選び、右手でフリック（タップ あ・← い・↑ う・→ え・↓ お）。濁点や小文字は ゛゜ キーで後から付けます。"
+        case .alpha:
+            return "左手で abc などのキーを選び、右手でフリック（タップ・←・↑・→ の順）。大文字は小文字を打ってから a/A キーで。"
+        case .symbol:
+            return "左手で 1〜0 などのキーを選び、右手でフリック（タップは数字、← ↑ → ↓ で記号）。"
+        }
+    }
+
     var body: some View {
         HStack(alignment: .center, spacing: 24) {
             VStack(alignment: .leading, spacing: 6) {
@@ -98,15 +109,11 @@ private struct TitleView: View {
                         .foregroundStyle(Palette.miss)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("左手で行を選び、右手でフリック（タップ あ・← い・↑ う・→ え・↓ お）。濁点や小文字は ゛゜ キーで後から付けます。")
+                    Text(description)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(game.lastTyped.isEmpty ? "ここで試し打ちできます" : game.lastTyped)
-                    .font(.title3.monospaced())
-                    .foregroundStyle(game.lastTyped.isEmpty ? .secondary : .primary)
-                    .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .allowsHitTesting(false)
@@ -117,11 +124,19 @@ private struct TitleView: View {
                 }
                 .pickerStyle(.segmented)
                 HStack(spacing: 16) {
+                    Picker("文字", selection: $game.mode) {
+                        ForEach(InputMode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
                     Toggle("ガイド", isOn: $game.guide)
-                    Toggle("AI 例文", isOn: $game.aiWords)
+                        .fixedSize()
                 }
                 HStack {
-                    if game.aiWords {
+                    if game.mode == .kana {
+                        Toggle("AI 例文", isOn: $game.aiWords)
+                            .fixedSize()
+                    }
+                    if game.usesAI {
                         TextField("お題", text: $game.theme)
                             .textFieldStyle(.roundedBorder)
                             .submitLabel(.done)
@@ -143,7 +158,7 @@ private struct TitleView: View {
                     }
                 }
             }
-            .frame(width: 300)
+            .frame(width: 320)
         }
         .padding(.horizontal, 16)
         .frame(maxHeight: .infinity)
@@ -292,9 +307,41 @@ private struct PadsLayer: View {
             }
             .opacity(translucent ? 0.45 : 1)
             .allowsHitTesting(false)
+            if game.phase == .title {
+                // What is typed on the title screen, between the pads.
+                let gap = layout.rightPad.minX - layout.leftPad.maxX
+                // Its bottom 16 pt above the pads' top.
+                TrialText(text: game.lastTyped)
+                    .frame(width: max(gap - 16, 0), height: TrialText.height)
+                    .position(x: layout.size.width / 2, y: layout.top - 16 - TrialText.height / 2)
+                    .allowsHitTesting(false)
+            }
             TouchPad(game: game, layout: layout)
         }
         .frame(width: layout.size.width, height: layout.size.height)
+    }
+}
+
+/// The text typed for trying the keypad, ending in a blinking caret.
+private struct TrialText: View {
+    static let height: CGFloat = 26
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 1) {
+            Text(text)
+                .lineLimit(1)
+                .truncationMode(.head)
+            TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                let on = Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0
+                Rectangle()
+                    .fill(Palette.accent)
+                    .frame(width: 2, height: TrialText.height)
+                    .opacity(on ? 1 : 0)
+            }
+            .fixedSize()
+        }
+        .font(.title3.monospaced())
     }
 }
 
@@ -353,7 +400,7 @@ private struct KeypadView: View {
                 HStack(spacing: 0) {
                     ForEach(0..<Kana.cols, id: \.self) { c in
                         let pos = KeyPos(row: r, col: c)
-                        KeyCap(text: Kana.keypad[r][c].label, width: w, height: h,
+                        KeyCap(text: game.mode.key(pos).label, width: w, height: h,
                                fill: pos == game.key ? Palette.accent : Palette.key,
                                outline: hint?.0 == pos ? Palette.hint : nil)
                     }
