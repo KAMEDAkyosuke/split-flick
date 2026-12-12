@@ -41,7 +41,10 @@
 //!   left small btn  commit any conversion and close (⧉ on a Steam Deck)
 //!   right small btn settings (☰ on a Steam Deck): D-pad ↑ ↓ choose, ← →
 //!                   change, ☰ or B close; kept in
-//!                   ~/.config/split-flick/settings.json
+//!                   ~/.config/split-flick/settings.json. "大きさと位置" (A):
+//!                   D-pad ← → width, ↑ ↓ height (for all games), left stick
+//!                   moves the keyboard (for this game, kept in
+//!                   ~/.config/split-flick/positions), Y default, A or B back
 //!   L4+R4           close (a conversion in progress is kept)
 //!
 //! Usage: split-flick-keyboard [--show]   (in Game Mode; DISPLAY defaults to :0)
@@ -77,8 +80,16 @@ fn run(kb: &mut Keyboard, sigfd: RawFd) -> Result<(), Box<dyn std::error::Error>
         if kb.win.events()? {
             kb.exposed();
         }
+        // At most one frame per keyboard::FRAME; the controller reports far
+        // more often while the keyboard is being moved.
+        let mut wait = None;
         if kb.dirty {
-            kb.redraw()?;
+            let next = kb.last_redraw + keyboard::FRAME;
+            if Instant::now() >= next {
+                kb.redraw()?;
+            } else {
+                wait = Some(next);
+            }
         }
         kb.win.flush();
 
@@ -90,7 +101,7 @@ fn run(kb: &mut Keyboard, sigfd: RawFd) -> Result<(), Box<dyn std::error::Error>
         fds.extend(kb.reader.devices.iter().map(|d| libc::pollfd { fd: d.fd, events: libc::POLLIN, revents: 0 }));
         let grabbed = fds.len();
         fds.extend(kb.grabber.fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }));
-        let timeout = kb.overlay_at.map_or(-1, |t| {
+        let timeout = [kb.overlay_at, wait].into_iter().flatten().min().map_or(-1, |t| {
             t.saturating_duration_since(Instant::now()).as_millis() as i32 + 1
         });
         let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
@@ -134,6 +145,16 @@ fn main() {
     let sigfd = signal_fd();
     if std::env::args().any(|a| a == "--show") {
         kb.show();
+        if let Ok(screen) = std::env::var("SPLIT_FLICK_SCREEN") {
+            kb.open_screen(&screen);
+        }
+        if std::env::var_os("SPLIT_FLICK_SELF_TEST").is_some() {
+            if let Err(e) = kb.self_test() {
+                eprintln!("self test: {e}");
+            }
+            kb.grabber.release();
+            return;
+        }
     }
     let r = run(&mut kb, sigfd);
     kb.grabber.release();

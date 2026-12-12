@@ -130,25 +130,92 @@ pub fn send_text(text: &str) -> bool {
 
 pub struct Setting {
     pub key: &'static str,
-    pub label: &'static str,
     pub default: i32,
     pub min: i32,
     pub max: i32,
     pub step: i32,
 }
 
-/// All in percent.
-pub const SETTINGS: [Setting; 2] = [
-    Setting { key: "size", label: "キーボードの大きさ", default: 100, min: 70, max: 130, step: 10 },
-    Setting { key: "left_span", label: "子音の一覧の範囲", default: 50, min: 30, max: 100, step: 10 },
+/// Shared by all games. Width and height in percent of the default size: the
+/// width is that of the middle column (the trackpads stay square), the height
+/// that of the trackpads.
+pub const SETTINGS: [Setting; 3] = [
+    Setting { key: "width", default: 100, min: 30, max: 150, step: 5 },
+    Setting { key: "height", default: 100, min: 70, max: 130, step: 5 },
+    Setting { key: "left_span", default: 50, min: 30, max: 100, step: 10 },
 ];
-pub const SIZE: usize = 0;
-pub const LEFT_SPAN: usize = 1;
+pub const WIDTH: usize = 0;
+pub const HEIGHT: usize = 1;
+pub const LEFT_SPAN: usize = 2;
+pub type Settings = [i32; 3];
 
-fn settings_path() -> PathBuf {
+pub fn valid(i: usize, v: i32) -> bool {
+    let s = &SETTINGS[i];
+    (s.min..=s.max).contains(&v) && (v - s.min) % s.step == 0
+}
+
+fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
-    base.join(NAME).join("settings.json")
+    base.join(NAME)
+}
+
+fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+/// Write a config file through a temporary one, so it is never half written.
+fn write_config(path: &std::path::Path, body: &str) {
+    let tmp = path.with_extension("tmp");
+    let r = (|| {
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&tmp, body)?;
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = r {
+        eprintln!("cannot save {}: {e}", path.display());
+    }
+}
+
+// --------------------------------------------------------- per-game places
+
+/// Where the keyboard goes when nothing is saved for the game: its centre in
+/// thousandths of the screen, at the bottom in the middle.
+pub const DEFAULT_POSITION: (i32, i32) = (500, 775);
+/// The name positions are kept under when the game is not known.
+pub const NO_GAME: &str = "-";
+
+fn positions_path() -> PathBuf {
+    config_dir().join("positions")
+}
+
+/// The keyboard's position for each game: lines of "GAME X Y".
+pub fn load_positions() -> Vec<(String, (i32, i32))> {
+    let text = fs::read_to_string(positions_path()).unwrap_or_default();
+    text.lines().filter_map(|l| {
+        let mut it = l.split_whitespace();
+        let (g, x, y) = (it.next()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+        ((0..=1000).contains(&x) && (0..=1000).contains(&y)).then(|| (g.to_string(), (x, y)))
+    }).collect()
+}
+
+pub fn save_positions(positions: &[(String, (i32, i32))]) {
+    let body: String = positions.iter().map(|(g, (x, y))| format!("{g} {x} {y}\n")).collect();
+    write_config(&positions_path(), &body);
+}
+
+/// The Steam app id of the game last started with split-flick, which the
+/// launcher writes into game-DISPLAY while the game runs. The game's display
+/// (gamescope gives each game its own Xwayland) is not the keyboard's, so the
+/// newest file is taken.
+pub fn current_game() -> Option<String> {
+    let newest = fs::read_dir(runtime_dir()).ok()?.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("game-"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()?;
+    let id = fs::read_to_string(newest.1).ok()?;
+    let id = id.trim();
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric())).then(|| id.to_string())
 }
 
 /// The integer after "key": in a small JSON object.
@@ -159,31 +226,28 @@ fn json_int(text: &str, key: &str) -> Option<i32> {
     rest[..end].parse().ok()
 }
 
-pub fn load_settings() -> [i32; 2] {
+pub fn load_settings() -> Settings {
     let text = fs::read_to_string(settings_path()).unwrap_or_default();
-    let mut values = [0; 2];
-    for (v, s) in values.iter_mut().zip(&SETTINGS) {
+    let mut values = [0; 3];
+    for (i, (v, s)) in values.iter_mut().zip(&SETTINGS).enumerate() {
         *v = match json_int(&text, s.key) {
-            Some(x) if (s.min..=s.max).contains(&x) && (x - s.min) % s.step == 0 => x,
+            Some(x) if valid(i, x) => x,
             _ => s.default,
         };
+    }
+    // Earlier versions had one "size", which scaled the trackpads.
+    if json_int(&text, "height").is_none() {
+        if let Some(size) = json_int(&text, "size").filter(|&x| valid(HEIGHT, x)) {
+            values[HEIGHT] = size;
+        }
     }
     values
 }
 
-pub fn save_settings(values: &[i32; 2]) {
-    let path = settings_path();
+pub fn save_settings(values: &Settings) {
     let body = format!("{{{}}}", SETTINGS.iter().zip(values)
         .map(|(s, v)| format!("\"{}\": {v}", s.key)).collect::<Vec<_>>().join(", "));
-    let tmp = path.with_extension("json.tmp");
-    let r = (|| {
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, &path)
-    })();
-    if let Err(e) = r {
-        eprintln!("cannot save settings: {e}");
-    }
+    write_config(&settings_path(), &body);
 }
 
 #[cfg(test)]
@@ -196,5 +260,6 @@ mod tests {
         assert_eq!(json_int(t, "size"), Some(110));
         assert_eq!(json_int(t, "left_span"), Some(40));
         assert_eq!(json_int(t, "other"), None);
+        assert!(valid(HEIGHT, 115) && !valid(HEIGHT, 112) && !valid(WIDTH, 155));
     }
 }

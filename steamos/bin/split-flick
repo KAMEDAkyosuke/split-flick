@@ -247,8 +247,12 @@ run_wrapped() {
     # Steam stops a game by signalling its whole process tree; carry on to
     # the cleanup once the game is gone instead of dying with it.
     trap ':' TERM INT HUP
+    # The keyboard keeps its position per game; tell it which game runs.
+    local game="${SteamAppId:-${SteamGameId:-}}" game_file="${RUNTIME_DIR}/game-${n}"
+    [[ "$game" =~ ^[0-9]+$ ]] && printf '%s\n' "$game" >"$game_file"
     XMODIFIERS="@im=${XIM_NAME}" "$@" {users}>&-
     local rc=$?
+    [[ -n "$game" && "$(cat "$game_file" 2>/dev/null)" == "$game" ]] && rm -f "$game_file"
 
     if flock -x -n "$users"; then
         stop "$n" >/dev/null 2>&1

@@ -8,7 +8,7 @@ use crate::controller::{self as sc, Haptic, Reader, Side};
 use crate::keys::{self, Dir, Key, Mode, Point, CASE, EMPTY_SECTOR, HEX_SECTORS, PAD_COLS, PAD_ROWS};
 use crate::mozc::{self, Mozc};
 use crate::render::{Anchor, Canvas, Rgba};
-use crate::system::{self, Grabber, LEFT_SPAN, SETTINGS, SIZE};
+use crate::system::{self, Grabber, Settings, DEFAULT_POSITION, HEIGHT, LEFT_SPAN, NO_GAME, SETTINGS, WIDTH};
 use crate::x11::Window;
 
 const TOGGLE: u32 = sc::L4 | sc::R4;
@@ -29,6 +29,20 @@ const HAPTIC_GAIN_DB: i8 = -12;
 /// one does not flash.
 const SHOW_DELAY: Duration = Duration::from_millis(50);
 
+/// D-pad held in the size and position mode: repeat after this, then every
+/// REPEAT_EVERY.
+const REPEAT_AFTER: Duration = Duration::from_millis(400);
+const REPEAT_EVERY: Duration = Duration::from_millis(70);
+/// Left stick moving the keyboard: dead zone (fraction of full tilt) and the
+/// speed at full tilt, in screen heights per second.
+const MOVE_DEAD: f64 = 0.2;
+const MOVE_SPEED: f64 = 0.8;
+/// Draw at most this often (the controller reports every few milliseconds).
+pub const FRAME: Duration = Duration::from_millis(16);
+
+/// Lines of the settings screen.
+const SETTING_ITEMS: [&str; 2] = ["大きさと位置", "子音の一覧の範囲"];
+
 const BLUE: Rgba = [0.35, 0.55, 1.0, 0.9];
 const WHITE: Rgba = [1.0, 1.0, 1.0, 1.0];
 
@@ -38,6 +52,47 @@ fn faint(a: f32) -> Rgba {
 
 fn dist(a: Point, b: Point) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// A saved position (thousandths of the screen) as fractions.
+fn to_fraction(p: (i32, i32)) -> (f64, f64) {
+    (p.0 as f64 / 1000.0, p.1 as f64 / 1000.0)
+}
+
+/// Where the keyboard is drawn, in pixels.
+struct Geometry {
+    /// layout unit: 1 px on a 1280x800 screen
+    u: f32,
+    /// a trackpad (square)
+    side: f32,
+    pad: f32,
+    pw: f32,
+    ph: f32,
+    px: f32,
+    py: f32,
+}
+
+impl Geometry {
+    /// Three columns: the left trackpad, the text and candidates, the right
+    /// trackpad. The height setting scales the trackpads, the width setting
+    /// the middle column; pos is the centre (fractions of the screen), and
+    /// the keyboard is kept on the screen.
+    fn new(width: f32, height: f32, settings: &Settings, pos: (f64, f64)) -> Geometry {
+        let u = height / 800.0;
+        let pad = 16.0 * u;
+        let gaps = 2.0 * pad + 40.0 * u;
+        let min_mid = 120.0 * u;
+        let side = (280.0 * u * settings[HEIGHT] as f32 / 100.0)
+            .min(height * 0.55)
+            .min((width - gaps - min_mid) / 2.0);
+        let mid = (568.0 * u * settings[WIDTH] as f32 / 100.0)
+            .max(min_mid)
+            .min(width - 2.0 * side - gaps);
+        let (pw, ph) = (2.0 * side + gaps + mid, side + 2.0 * pad);
+        let px = (pos.0 as f32 * width - pw / 2.0).clamp(0.0, (width - pw).max(0.0));
+        let py = (pos.1 as f32 * height - ph / 2.0).clamp(0.0, (height - ph).max(0.0));
+        Geometry { u, side, pad, pw, ph, px, py }
+    }
 }
 
 pub struct Keyboard {
@@ -58,9 +113,21 @@ pub struct Keyboard {
     gesture_mode: Mode,
     /// R1 held during the current right-hand input
     gesture_shift: bool,
-    settings: [i32; 2],
+    settings: Settings,
     settings_open: bool,
     settings_item: usize,
+    /// the size and position mode (in the settings)
+    adjusting: bool,
+    /// the keyboard's centre, fractions of the screen (saved in 1/1000)
+    pos: (f64, f64),
+    /// the game the keyboard is open for (its Steam app id), and where the
+    /// keyboard goes for each game
+    game: String,
+    positions: Vec<(String, (i32, i32))>,
+    /// D-pad direction held while adjusting, and when it repeats
+    repeat: Option<(u32, Instant)>,
+    /// when the last report came, for moving with the stick
+    last_report: Option<Instant>,
     l2_down: bool,
     r2_down: bool,
     /// keypad (row, col); starts on あ
@@ -81,8 +148,9 @@ pub struct Keyboard {
     pub dirty: bool,
     /// when to show the overlay (after a frame was drawn)
     pub overlay_at: Option<Instant>,
-    /// rows from here down were drawn last time
-    drawn_top: u32,
+    /// rows drawn on last time
+    drawn: Option<(u32, u32)>,
+    pub last_redraw: Instant,
 }
 
 impl Keyboard {
@@ -102,15 +170,18 @@ impl Keyboard {
         }
         let paths: Vec<&str> = reader.devices.iter().map(|d| d.path.as_str()).collect();
         eprintln!("devices: {}", paths.join(", "));
+        let settings = system::load_settings();
         Ok(Keyboard {
             win, canvas, reader, grabber: Grabber::default(), mozc, debug,
             last_char: None, message: String::new(), visible: false,
             mode: Mode::Kana, gesture_mode: Mode::Kana, gesture_shift: false,
-            settings: system::load_settings(), settings_open: false, settings_item: 0,
+            settings, settings_open: false, settings_item: 0,
+            adjusting: false, pos: (0.5, 0.775), repeat: None, last_report: None,
+            game: NO_GAME.to_string(), positions: system::load_positions(),
             l2_down: false, r2_down: false, key: (0, 0), touch: None,
             flick_start: None, flick_now: None, sector: None, prev_buttons: 0,
             conv: None, left_stick: Dir::C, device: None,
-            dirty: true, overlay_at: None, drawn_top: 0,
+            dirty: true, overlay_at: None, drawn: None, last_redraw: Instant::now(),
         })
     }
 
@@ -146,13 +217,18 @@ impl Keyboard {
             return;
         }
 
-        if pressed & RIGHT_SMALL != 0 || (self.settings_open && pressed & sc::B != 0) {
+        if pressed & RIGHT_SMALL != 0 || (self.settings_open && !self.adjusting && pressed & sc::B != 0) {
+            self.end_adjust();
             self.settings_open = !self.settings_open;
             // A right-hand gesture in progress is dropped, not typed.
             self.flick_start = None;
             self.flick_now = None;
             self.sector = None;
             self.dirty = true;
+            return;
+        }
+        if self.adjusting {
+            self.handle_adjust(st, pressed);
             return;
         }
         if self.settings_open {
@@ -295,28 +371,148 @@ impl Keyboard {
         }
     }
 
-    /// D-pad ↑ ↓ chooses a setting, ← → changes it (saved at once).
+    /// D-pad ↑ ↓ chooses a line, A opens the size and position mode, ← →
+    /// changes the keypad's span (saved at once).
     fn handle_settings(&mut self, pressed: u32) {
-        let n = SETTINGS.len();
+        let n = SETTING_ITEMS.len();
         if pressed & sc::DPAD_UP != 0 {
             self.settings_item = (self.settings_item + n - 1) % n;
         }
         if pressed & sc::DPAD_DOWN != 0 {
             self.settings_item = (self.settings_item + 1) % n;
         }
-        let delta = (pressed & sc::DPAD_RIGHT != 0) as i32 - (pressed & sc::DPAD_LEFT != 0) as i32;
-        if delta != 0 {
-            let s = &SETTINGS[self.settings_item];
-            let v = &mut self.settings[self.settings_item];
-            let value = (*v + delta * s.step).clamp(s.min, s.max);
-            if value != *v {
-                *v = value;
-                system::save_settings(&self.settings);
-            }
+        if self.settings_item == 0 && pressed & sc::A != 0 {
+            self.adjusting = true;
+            self.repeat = None;
+            self.last_report = None;
         }
-        if pressed & (sc::DPAD_UP | sc::DPAD_DOWN | sc::DPAD_LEFT | sc::DPAD_RIGHT) != 0 {
+        let delta = (pressed & sc::DPAD_RIGHT != 0) as i32 - (pressed & sc::DPAD_LEFT != 0) as i32;
+        if self.settings_item == 1 && delta != 0 && self.step(LEFT_SPAN, delta) {
+            system::save_settings(&self.settings);
+        }
+        if pressed & (sc::DPAD_UP | sc::DPAD_DOWN | sc::DPAD_LEFT | sc::DPAD_RIGHT | sc::A) != 0 {
             self.dirty = true;
         }
+    }
+
+    /// Change setting i by delta steps; true if it changed.
+    fn step(&mut self, i: usize, delta: i32) -> bool {
+        let s = &SETTINGS[i];
+        let value = (self.settings[i] + delta * s.step).clamp(s.min, s.max);
+        let changed = value != self.settings[i];
+        self.settings[i] = value;
+        changed
+    }
+
+    /// The size and position mode: D-pad ← → width, ↑ ↓ height (repeating
+    /// while held), left stick moves, Y back to the default, A or B back to
+    /// the settings. Saved when the mode is left.
+    fn handle_adjust(&mut self, st: &sc::State, pressed: u32) {
+        let now = Instant::now();
+        if pressed & (sc::A | sc::B) != 0 {
+            self.end_adjust();
+            self.dirty = true;
+            return;
+        }
+        if pressed & sc::Y != 0 {
+            for i in [WIDTH, HEIGHT] {
+                self.settings[i] = SETTINGS[i].default;
+            }
+            self.pos = to_fraction(DEFAULT_POSITION);
+            self.dirty = true;
+        }
+
+        let mut act = 0;
+        for d in [sc::DPAD_LEFT, sc::DPAD_RIGHT, sc::DPAD_UP, sc::DPAD_DOWN] {
+            if pressed & d != 0 {
+                act = d;
+                self.repeat = Some((d, now + REPEAT_AFTER));
+            }
+        }
+        if act == 0 {
+            if let Some((d, at)) = self.repeat {
+                if st.buttons & d == 0 {
+                    self.repeat = None;
+                } else if now >= at {
+                    act = d;
+                    self.repeat = Some((d, now + REPEAT_EVERY));
+                }
+            }
+        }
+        let (i, delta) = match act {
+            sc::DPAD_LEFT => (WIDTH, -1),
+            sc::DPAD_RIGHT => (WIDTH, 1),
+            sc::DPAD_UP => (HEIGHT, 1),
+            sc::DPAD_DOWN => (HEIGHT, -1),
+            _ => (WIDTH, 0),
+        };
+        let before = self.geometry();
+        let mut changed = delta != 0 && self.step(i, delta);
+        // Past what the screen allows the keyboard no longer grows; keep the
+        // number where it stopped.
+        let after = self.geometry();
+        if changed && delta > 0 && (after.pw, after.side) == (before.pw, before.side) {
+            self.step(i, -1);
+            changed = false;
+        }
+        if changed {
+            self.keep_on_screen();
+            self.dirty = true;
+        }
+
+        // Left stick: move at a speed that grows with the tilt.
+        let dt = self.last_report.map_or(0.0, |t| (now - t).as_secs_f64().min(0.05));
+        self.last_report = Some(now);
+        let (x, y) = (st.lx as f64 / 32767.0, st.ly as f64 / 32767.0);
+        let m = x.hypot(y);
+        if m > MOVE_DEAD && dt > 0.0 {
+            let speed = (m.min(1.0) - MOVE_DEAD) / (1.0 - MOVE_DEAD) * MOVE_SPEED * dt / m;
+            let (w, h) = (self.canvas.width() as f64, self.canvas.height() as f64);
+            self.pos.0 += x * speed * h / w; // same speed across as down
+            self.pos.1 -= y * speed; // stick Y grows upwards
+            self.keep_on_screen();
+            self.dirty = true;
+        }
+    }
+
+    /// Keep pos where the keyboard is actually drawn (it is kept on the screen).
+    fn keep_on_screen(&mut self) {
+        let g = self.geometry();
+        let (w, h) = (self.canvas.width() as f64, self.canvas.height() as f64);
+        self.pos = (((g.px + g.pw / 2.0) as f64 / w), ((g.py + g.ph / 2.0) as f64 / h));
+    }
+
+    /// Leave the size and position mode, saving the size (for all games)
+    /// and the position (for this game).
+    fn end_adjust(&mut self) {
+        if !self.adjusting {
+            return;
+        }
+        self.adjusting = false;
+        self.repeat = None;
+        system::save_settings(&self.settings);
+        let place = ((self.pos.0 * 1000.0).round().clamp(0.0, 1000.0) as i32,
+                     (self.pos.1 * 1000.0).round().clamp(0.0, 1000.0) as i32);
+        self.positions.retain(|(g, _)| *g != self.game);
+        if place != DEFAULT_POSITION {
+            self.positions.push((self.game.clone(), place));
+        }
+        system::save_positions(&self.positions);
+    }
+
+    /// Take the position saved for the game running now.
+    fn place_for_game(&mut self) {
+        self.game = system::current_game().unwrap_or_else(|| NO_GAME.to_string());
+        let place = self.positions.iter().find(|(g, _)| *g == self.game)
+            .map_or(DEFAULT_POSITION, |(_, p)| *p);
+        self.pos = to_fraction(place);
+        if self.debug {
+            println!("game {}: position {place:?}", self.game);
+        }
+    }
+
+    fn geometry(&self) -> Geometry {
+        Geometry::new(self.canvas.width(), self.canvas.height(), &self.settings, self.pos)
     }
 
     fn key_at(&self, r: usize, c: usize) -> &'static Key {
@@ -501,6 +697,7 @@ impl Keyboard {
     }
 
     pub fn show(&mut self) {
+        self.place_for_game();
         self.visible = true;
         self.message.clear();
         self.grabber.grab();
@@ -509,11 +706,48 @@ impl Keyboard {
     }
 
     pub fn hide(&mut self) {
+        self.end_adjust();
         self.visible = false;
         self.settings_open = false;
         self.overlay_at = None;
         self.grabber.release();
         self.win.set_overlay(false);
+        self.dirty = true;
+    }
+
+    /// For checking the drawing: move and resize the keyboard as the stick
+    /// and the D-pad would, then count the window's rows that still hold
+    /// pixels outside the keyboard.
+    pub fn self_test(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.open_screen("adjust");
+        self.redraw()?;
+        // down and right, then back up and left
+        let steps: Vec<(f64, f64, i32, i32)> = (0..240).map(|i| {
+            let t = if i < 120 { i as f64 / 119.0 } else { (239 - i) as f64 / 119.0 };
+            (0.3 + 0.4 * t, 0.2 + 0.6 * t, 150 - (i as i32 % 25) * 5, 130 - (i as i32 % 13) * 5)
+        }).collect();
+        for (x, y, w, h) in steps {
+            self.pos = (x, y);
+            self.settings[WIDTH] = w.clamp(30, 150);
+            self.settings[HEIGHT] = h.clamp(70, 130);
+            self.keep_on_screen();
+            self.redraw()?;
+        }
+        let data = self.win.read_back()?;
+        let (w, h) = (self.canvas.pixmap.width() as usize, self.canvas.pixmap.height() as usize);
+        let (top, bottom) = self.drawn.unwrap_or((0, 0));
+        let stale: Vec<usize> = (0..h).filter(|&y| (y as u32) < top || (y as u32) >= bottom)
+            .filter(|&y| (0..w).any(|x| data[(y * w + x) * 4 + 3] != 0)).collect();
+        println!("keyboard rows {top}..{bottom}; rows outside it with pixels: {} {:?}",
+                 stale.len(), &stale[..stale.len().min(20)]);
+        Ok(())
+    }
+
+    /// For checking the drawing: open on the settings or the size and
+    /// position screen.
+    pub fn open_screen(&mut self, screen: &str) {
+        self.settings_open = matches!(screen, "settings" | "adjust");
+        self.adjusting = screen == "adjust";
         self.dirty = true;
     }
 
@@ -529,19 +763,37 @@ impl Keyboard {
 
     /// The window was exposed: everything has to be sent again.
     pub fn exposed(&mut self) {
-        self.drawn_top = 0;
+        self.drawn = Some((0, self.canvas.pixmap.height()));
         self.dirty = true;
     }
 
     // -- drawing
 
-    /// Draw and send the frame to the window.
+    /// Draw and send the frame to the window: only the rows the keyboard is
+    /// on now or was on last time.
     pub fn redraw(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let h = self.canvas.pixmap.height();
-        let top = if self.visible { self.draw() } else { self.canvas.clear_from(0); h };
-        let from = top.min(self.drawn_top);
-        self.win.put(&self.canvas.pixmap, from)?;
-        self.drawn_top = top;
+        let g = self.geometry();
+        // The rows drawn on, with a margin: outlines and anti-aliasing reach a
+        // little past the keyboard's edges. Rows not counted here would never
+        // be cleared again.
+        let margin = (4.0 * g.u).ceil() + 2.0;
+        let band = self.visible.then(|| {
+            ((g.py - margin).floor().max(0.0) as u32, ((g.py + g.ph + margin).ceil() as u32).min(h))
+        });
+        let rows = match (band, self.drawn) {
+            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+            (a, b) => a.or(b),
+        };
+        self.dirty = false;
+        self.last_redraw = Instant::now();
+        let Some((from, to)) = rows else { return Ok(()) };
+        self.canvas.clear_rows(from, to);
+        if self.visible {
+            self.draw(&g);
+        }
+        self.win.put(&self.canvas.pixmap, from, to)?;
+        self.drawn = band;
         // For checking the drawing: the frame as "WIDTH HEIGHT\n" and RGBA.
         if let Some(path) = std::env::var_os("SPLIT_FLICK_DUMP") {
             let p = &self.canvas.pixmap;
@@ -549,30 +801,20 @@ impl Keyboard {
             out.extend_from_slice(p.data());
             let _ = std::fs::write(path, out);
         }
-        self.dirty = false;
         Ok(())
     }
 
-    /// Draw the keyboard; returns the first row drawn on.
-    fn draw(&mut self) -> u32 {
-        // Three columns: the left trackpad with the keypad, the text with
-        // candidates, the right trackpad with the flick cross. Both pads are
-        // drawn as squares of the same size, and the keypad covers the middle
-        // of the left one ("left_span"), as the thumb does on the trackpad.
-        let (width, height) = (self.canvas.width(), self.canvas.height());
-        let u = height / 800.0; // layout unit: 1 px on a 1280x800 screen
-        let scale = self.settings[SIZE] as f32 / 100.0;
-        let pad = 16.0 * u;
-        let pw = (width - 48.0 * u).min(1200.0 * u * scale);
-        // a trackpad; never so large that the middle column or the game goes
-        let side = (280.0 * u * scale).min((pw - 2.0 * pad - 40.0 * u - 240.0 * u) / 2.0).min(height * 0.55);
-        let ph = side + 2.0 * pad;
-        let (px, py) = ((width - pw) / 2.0, height - ph - 24.0 * u);
-        let top = (py.floor().max(0.0)) as u32;
+    /// Draw the keyboard: the left trackpad with the keypad, the text with
+    /// candidates, the right trackpad with the flick cross. Both pads are
+    /// drawn as squares of the same size, and the keypad covers the middle of
+    /// the left one ("left_span"), as the thumb does on the trackpad.
+    fn draw(&mut self, g: &Geometry) {
+        let Geometry { u, side, pad, pw, ph, px, py } = *g;
         let c = &mut self.canvas;
-        c.clear_from(top.min(self.drawn_top));
-
         c.rect(px, py, pw, ph, 14.0 * u, [0.08, 0.09, 0.11, 0.88]);
+        if self.adjusting {
+            c.stroke_rect(px + u, py + u, pw - 2.0 * u, ph - 2.0 * u, 13.0 * u, 3.0 * u, BLUE);
+        }
         let (lx, ly) = (px + pad, py + pad); // left trackpad
         let rx = px + pw - pad - side; // right trackpad
         for x in [lx, rx] {
@@ -623,9 +865,13 @@ impl Keyboard {
         // middle: text being converted and candidates, or the settings
         let mx0 = lx + side + 20.0 * u;
         let mw = (rx - 20.0 * u) - mx0;
+        if self.adjusting {
+            self.draw_adjust(mx0, py + pad, mw, side, u);
+            return;
+        }
         if self.settings_open {
             self.draw_settings(mx0, py + pad, mw, side, u);
-            return top;
+            return;
         }
         let c = &mut self.canvas;
         let ty = py + pad + 23.0 * u;
@@ -650,29 +896,52 @@ impl Keyboard {
             self.canvas.label(&msg, mx0 + mw / 2.0, py + pad + 72.0 * u, 14.0 * u,
                               [1.0, 0.6, 0.5, 1.0], Anchor::Centre);
         }
-        top
+    }
+
+    /// A panel of lines (label, value) in the middle column, with a title
+    /// and a hint at the bottom; text shrinks with a narrow column.
+    fn draw_panel(&mut self, x: f32, y: f32, width: f32, height: f32, u: f32,
+                  title: &str, lines: &[(&str, String)], selected: Option<usize>, hint: &str) {
+        // Everything shrinks with a column narrower or lower than the default.
+        let k = (width / (440.0 * u)).min(height / (280.0 * u)).clamp(0.5, 1.0) * u;
+        let c = &mut self.canvas;
+        c.rect(x, y, width, height, 10.0 * u, faint(0.08));
+        c.label(title, x + 16.0 * k, y + 26.0 * k, 20.0 * k, WHITE, Anchor::West);
+        let row_h = 52.0 * k;
+        for (i, (label, value)) in lines.iter().enumerate() {
+            let ry = y + 64.0 * k + i as f32 * row_h;
+            if selected == Some(i) {
+                c.rect(x + 8.0 * k, ry, width - 16.0 * k, row_h - 8.0 * k, 8.0 * k, BLUE);
+            }
+            let cy = ry + (row_h - 8.0 * k) / 2.0;
+            c.label(label, x + 20.0 * k, cy, 17.0 * k, WHITE, Anchor::West);
+            let w = c.label_width(value, 17.0 * k);
+            c.label(value, x + width - 20.0 * k - w, cy, 17.0 * k, WHITE, Anchor::West);
+        }
+        c.label(hint, x + width / 2.0, y + height - 20.0 * k, 13.0 * k, faint(0.6), Anchor::Centre);
     }
 
     fn draw_settings(&mut self, x: f32, y: f32, width: f32, height: f32, u: f32) {
-        let c = &mut self.canvas;
-        c.rect(x, y, width, height, 10.0 * u, faint(0.08));
-        c.label("設定", x + 16.0 * u, y + 26.0 * u, 20.0 * u, WHITE, Anchor::West);
-        let row_h = 52.0 * u;
-        for (i, s) in SETTINGS.iter().enumerate() {
-            let ry = y + 64.0 * u + i as f32 * row_h;
-            if i == self.settings_item {
-                c.rect(x + 8.0 * u, ry, width - 16.0 * u, row_h - 8.0 * u, 8.0 * u, BLUE);
-            }
-            let cy = ry + (row_h - 8.0 * u) / 2.0;
-            c.label(s.label, x + 20.0 * u, cy, 17.0 * u, WHITE, Anchor::West);
-            let value = self.settings[i];
-            let text = format!("{}{value}%{}", if value > s.min { "◀ " } else { "   " },
-                               if value < s.max { " ▶" } else { "   " });
-            let w = c.label_width(&text, 17.0 * u);
-            c.label(&text, x + width - 20.0 * u - w, cy, 17.0 * u, WHITE, Anchor::West);
-        }
-        c.label("十字キー ↑↓ 選ぶ　←→ 変える　☰ / B 閉じる", x + width / 2.0,
-                y + height - 20.0 * u, 13.0 * u, faint(0.6), Anchor::Centre);
+        let s = &SETTINGS[LEFT_SPAN];
+        let v = self.settings[LEFT_SPAN];
+        let lines = [
+            (SETTING_ITEMS[0], "A で調整".to_string()),
+            (SETTING_ITEMS[1], format!("{}{v}%{}", if v > s.min { "◀ " } else { "   " },
+                                       if v < s.max { " ▶" } else { "   " })),
+        ];
+        self.draw_panel(x, y, width, height, u, "設定", &lines, Some(self.settings_item),
+                        "十字キー ↑↓ 選ぶ　←→ 変える　A 決定　☰ / B 閉じる");
+    }
+
+    fn draw_adjust(&mut self, x: f32, y: f32, width: f32, height: f32, u: f32) {
+        let (w, h) = (self.settings[WIDTH], self.settings[HEIGHT]);
+        let lines = [
+            ("横幅（十字キー ←→）", format!("{w}%")),
+            ("高さ（十字キー ↑↓）", format!("{h}%")),
+            ("位置（このゲームだけ）", "左スティック".to_string()),
+        ];
+        self.draw_panel(x, y, width, height, u, "大きさと位置", &lines, None,
+                        "Y 元に戻す　A / B 戻る");
     }
 
     /// One row of candidates around the focused one.
@@ -741,4 +1010,30 @@ fn pad_surface(c: &mut Canvas, x: f32, y: f32, side: f32, u: f32) {
 /// Where a thumb is on a trackpad.
 fn dot(c: &mut Canvas, x: f32, y: f32, u: f32) {
     c.circle(x, y, 6.0 * u, [1.0, 0.85, 0.3, 0.95]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geometry(width: i32, height: i32, pos: (i32, i32)) -> Geometry {
+        Geometry::new(1280.0, 800.0, &[width, height, 50], to_fraction(pos))
+    }
+
+    #[test]
+    fn default_layout_is_unchanged() {
+        // As before the setting: 1200 x 312 px, 24 px above the bottom.
+        let g = geometry(100, 100, DEFAULT_POSITION);
+        assert_eq!((g.side, g.pw, g.ph, g.px), (280.0, 1200.0, 312.0, 40.0));
+        assert!((g.py - 464.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn kept_on_screen() {
+        let g = geometry(150, 130, (1000, 0));
+        assert!(g.px + g.pw <= 1280.0 && g.px >= 0.0 && g.py == 0.0);
+        let g = geometry(30, 70, (0, 1000));
+        assert_eq!((g.px, g.py + g.ph), (0.0, 800.0));
+        assert!(g.pw < 800.0);
+    }
 }

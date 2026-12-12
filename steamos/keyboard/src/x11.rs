@@ -94,9 +94,9 @@ impl Window {
         Ok(expose)
     }
 
-    /// Copy rows y0.. of the (premultiplied RGBA) pixmap to the window.
-    pub fn put(&mut self, pixmap: &tiny_skia::Pixmap, y0: u32) -> Result<(), Box<dyn Error>> {
-        let (w, h) = (pixmap.width(), pixmap.height());
+    /// Copy rows y0..y1 of the (premultiplied RGBA) pixmap to the window.
+    pub fn put(&mut self, pixmap: &tiny_skia::Pixmap, y0: u32, y1: u32) -> Result<(), Box<dyn Error>> {
+        let (w, h) = (pixmap.width(), pixmap.height().min(y1));
         let row = (w * 4) as usize;
         let max = self.conn.maximum_request_bytes().saturating_sub(64);
         let rows_per = (max / row).clamp(1, 64) as u32; // keeps buf small
@@ -113,6 +113,13 @@ impl Window {
         }
         self.conn.flush()?;
         Ok(())
+    }
+
+    /// The window's pixels (BGRA), for checking what the server holds.
+    pub fn read_back(&self) -> Result<Vec<u8>, Box<dyn Error>> {
+        let r = self.conn.get_image(ImageFormat::Z_PIXMAP, self.win, 0, 0, self.width, self.height, !0)?
+            .reply()?;
+        Ok(r.data)
     }
 
     pub fn flush(&self) {

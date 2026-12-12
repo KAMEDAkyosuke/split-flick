@@ -105,10 +105,13 @@ impl Canvas {
         self.pixmap.height() as f32
     }
 
-    /// Make rows from y on transparent.
-    pub fn clear_from(&mut self, y: u32) {
-        let start = (y.min(self.pixmap.height()) * self.pixmap.width() * 4) as usize;
-        self.pixmap.data_mut()[start..].fill(0);
+    /// Make rows y0..y1 transparent.
+    pub fn clear_rows(&mut self, y0: u32, y1: u32) {
+        let (w, h) = (self.pixmap.width(), self.pixmap.height());
+        let (a, b) = ((y0.min(h) * w * 4) as usize, (y1.min(h) * w * 4) as usize);
+        if a < b {
+            self.pixmap.data_mut()[a..b].fill(0);
+        }
     }
 
     fn fill(&mut self, path: Option<Path>, rgba: Rgba) {
