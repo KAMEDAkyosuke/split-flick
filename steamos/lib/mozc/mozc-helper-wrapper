@@ -1,0 +1,23 @@
+#!/bin/sh
+# Starts Mozc's command-line helper for the split-flick keyboard, with our
+# mozc_server shown at /usr/lib/mozc, the only place Mozc looks for it (a
+# compile-time constant).
+#
+# The helper gets a mozc_server of its own that ends with it: a helper that
+# finds a server left over from an earlier run (or one started by the IBus
+# engine in another namespace) rejects it, tries to start another one, which
+# exits because the old one holds the lock, and then waits forever. So the
+# keyboard uses its own Mozc profile, and the server lives in the helper's PID
+# namespace (with its own /proc, so that Mozc's check of the server through
+# /proc/<pid>/exe sees the right process) and dies with it.
+
+D="$(dirname "$(readlink -f "$0")")"
+PROFILE="${XDG_CONFIG_HOME:-$HOME/.config}/split-flick/mozc"
+
+mkdir -p "$PROFILE/mozc"
+
+XDG_CONFIG_HOME="$PROFILE" exec bwrap --dev-bind / / \
+    --unshare-pid --die-with-parent --proc /proc \
+    --overlay-src /usr/lib --tmp-overlay /usr/lib \
+    --dir /usr/lib/mozc --ro-bind "$D" /usr/lib/mozc \
+    "$D/mozc_emacs_helper" --suppress_stderr "$@"

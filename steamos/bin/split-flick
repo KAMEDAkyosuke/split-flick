@@ -1,0 +1,288 @@
+#!/bin/bash
+# split-flick - run a Proton game so the split-flick keyboard can type into it.
+#
+# The keyboard (lib/split-flick.py) cannot type Japanese as key presses:
+# Wine passes such characters on as plain WM_CHAR, which some games (e.g.
+# Diablo IV) read through the ANSI code page, so they arrive as "?" or
+# garbage. Instead, this wrapper runs a private IBus daemon on the game's
+# Xwayland display with a small engine (lib/commit-engine.py) and exposes it to
+# the game over XIM. The keyboard hands finished text to the engine through a
+# unix socket, and Wine delivers it as an IME result string, which the game
+# reads as Unicode. The game's own keys are left alone.
+#
+# Usage:
+#   Steam launch options:  /home/deck/.local/bin/split-flick %command%
+#   split-flick keyboard [--show]   run the keyboard (in Game Mode)
+#   split-flick start [DISPLAY] | stop | status | enable | disable | version
+#
+# `disable` makes the launch wrapper a no-op (for comparing behaviour without
+# it) until `enable` is run.
+
+set -u
+
+readonly VERSION="0.1.0"
+readonly NAME="split-flick"
+readonly XIM_NAME="split-flick"
+readonly ENGINE="split-flick-commit"
+
+readonly IBUS_DAEMON="/usr/bin/ibus-daemon"
+readonly IBUS_X11="/usr/lib/ibus/ibus-x11"
+readonly IBUS_CLI="/usr/bin/ibus"
+readonly DBUS_RUN_SESSION="/usr/bin/dbus-run-session"
+
+SELF_DIR="$(dirname "$(readlink -f "$0")")"
+# Installed as ~/.local/lib/split-flick; in a checkout the files are in ../lib.
+if [[ -d "${SELF_DIR}/../lib/${NAME}" ]]; then
+    LIB_DIR="${SELF_DIR}/../lib/${NAME}"
+else
+    LIB_DIR="${SELF_DIR}/../lib"
+fi
+readonly LIB_DIR
+readonly ENGINE_SCRIPT="${LIB_DIR}/commit-engine.py"
+readonly KEYBOARD_SCRIPT="${LIB_DIR}/split-flick.py"
+
+readonly RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${NAME}"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/${NAME}"
+readonly DCONF_PROFILE_FILE="${CONFIG_DIR}/dconf-profile"
+readonly LOG_FILE="${RUNTIME_DIR}/${NAME}.log"
+
+log() {
+    mkdir -p "$RUNTIME_DIR" 2>/dev/null
+    printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG_FILE" 2>/dev/null
+    printf '%s: %s\n' "$NAME" "$*" >&2
+}
+
+# ":1" or ":1.0" -> "1"
+display_number() {
+    local d="${1#*:}"
+    d="${d%%.*}"
+    [[ "$d" =~ ^[0-9]+$ ]] || return 1
+    printf '%s' "$d"
+}
+
+in_game_mode() {
+    [[ "${XDG_CURRENT_DESKTOP:-}" == "gamescope" || -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ]]
+}
+
+have_dependencies() {
+    local f
+    for f in "$IBUS_DAEMON" "$IBUS_X11" "$IBUS_CLI" "$DBUS_RUN_SESSION" "$ENGINE_SCRIPT"; do
+        [[ -e "$f" ]] || { log "missing $f"; return 1; }
+    done
+    python3 -c 'import gi; gi.require_version("IBus", "1.0")' 2>/dev/null \
+        || { log "python3 IBus bindings are not available"; return 1; }
+}
+
+ibus_address() { printf 'unix:path=%s/ibus-%s.sock' "$RUNTIME_DIR" "$1"; }
+unit_name() { printf '%s-%s-%s' "$NAME" "$1" "$2"; }
+
+# Our ibus-daemon would otherwise save its settings into the same dconf
+# database as Steam's own ibus.
+ensure_config() {
+    mkdir -p "$CONFIG_DIR" "$RUNTIME_DIR"
+    # dconf uses the db name in a D-Bus object path, so no hyphens.
+    printf 'user-db:%s\n' "${NAME//-/_}" >"$DCONF_PROFILE_FILE"
+}
+
+unit_active() { systemctl --user -q is-active "$1.service"; }
+
+wait_for() {
+    local tries="$1"; shift
+    while ((tries-- > 0)); do
+        "$@" >/dev/null 2>&1 && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+engine_selected() {
+    [[ "$(IBUS_ADDRESS="$1" "$IBUS_CLI" engine 2>/dev/null)" == "$ENGINE" ]]
+}
+
+# XIM_SERVERS on the root window keeps names of servers that have exited, so
+# check that the server's selection actually has an owner.
+xim_registered() {
+    DISPLAY=":$1" python3 - "@server=${XIM_NAME}" <<'EOF_PY'
+import ctypes, os, sys
+x11 = ctypes.CDLL("libX11.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XInternAtom.restype = ctypes.c_ulong
+x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x11.XGetSelectionOwner.restype = ctypes.c_ulong
+x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+dpy = x11.XOpenDisplay(os.environ["DISPLAY"].encode())
+if not dpy:
+    sys.exit(1)
+atom = x11.XInternAtom(dpy, sys.argv[1].encode(), 1)
+owner = x11.XGetSelectionOwner(dpy, atom) if atom else 0
+x11.XCloseDisplay(dpy)
+sys.exit(0 if owner else 1)
+EOF_PY
+}
+
+# run_unit UNIT [systemd-run options...] -- COMMAND...
+run_unit() {
+    local unit="$1"; shift
+    systemctl --user reset-failed "$unit.service" 2>/dev/null
+    # PartOf: stop together with Game Mode (its Xwayland goes away with it).
+    systemd-run --user --quiet --collect --unit="$unit" \
+        --property=PartOf=gamescope-session.target "$@"
+}
+
+start() {
+    # Two games launched at once would both try to create the same units.
+    local lock
+    mkdir -p "$RUNTIME_DIR"
+    exec {lock}>"${RUNTIME_DIR}/start-$1.lock"
+    flock -w 30 "$lock" || { log "timed out waiting for another start"; return 1; }
+    start_locked "$1"
+    local rc=$?
+    exec {lock}>&-
+    return "$rc"
+}
+
+start_locked() {
+    local n="$1"
+    local addr sock dunit eunit xunit
+    addr=$(ibus_address "$n")
+    sock="${addr#unix:path=}"
+    dunit=$(unit_name ibus "$n")
+    eunit=$(unit_name engine "$n")
+    xunit=$(unit_name xim "$n")
+
+    have_dependencies || return 1
+    ensure_config
+
+    if ! unit_active "$dunit"; then
+        rm -f "$sock"
+        # ibus-daemon refuses to start if the per-display address file in
+        # ~/.config/ibus/bus names a live daemon, and it would also overwrite
+        # that file. A private address file and session bus keep it separate
+        # from any other ibus (Steam's included).
+        run_unit "$dunit" \
+            --setenv=DISPLAY=":$n" \
+            --setenv=DCONF_PROFILE="$DCONF_PROFILE_FILE" \
+            --setenv=IBUS_ADDRESS_FILE="${RUNTIME_DIR}/ibus-${n}.address" \
+            "$DBUS_RUN_SESSION" -- \
+            "$IBUS_DAEMON" --address="$addr" --panel=disable \
+            --emoji-extension=disable --xim=false \
+            || { log "failed to start $dunit"; return 1; }
+        wait_for 50 test -S "$sock" || { log "ibus daemon did not come up"; return 1; }
+        log "started ibus daemon for display :$n"
+    fi
+
+    if ! unit_active "$eunit"; then
+        run_unit "$eunit" \
+            --property=BindsTo="$dunit.service" --property=After="$dunit.service" \
+            --property=Restart=on-failure --property=RestartSec=1 \
+            --setenv=IBUS_ADDRESS="$addr" \
+            --setenv=SPLIT_FLICK_COMMIT_SOCKET="${RUNTIME_DIR}/commit-${n}.sock" \
+            ${SPLIT_FLICK_DEBUG:+--setenv=SPLIT_FLICK_DEBUG=1} \
+            /usr/bin/python3 "$(readlink -f "$ENGINE_SCRIPT")" \
+            || { log "failed to start $eunit"; return 1; }
+        wait_for 50 engine_selected "$addr" \
+            || { log "engine $ENGINE did not become active"; return 1; }
+        log "started engine for display :$n"
+    fi
+
+    if ! unit_active "$xunit"; then
+        run_unit "$xunit" \
+            --property=BindsTo="$dunit.service" --property=After="$dunit.service" \
+            --setenv=DISPLAY=":$n" \
+            --setenv=IBUS_ADDRESS="$addr" \
+            "$IBUS_X11" --server-name="$XIM_NAME" \
+            || { log "failed to start $xunit"; return 1; }
+        log "started XIM server for display :$n"
+    fi
+
+    # Wine opens the input method once at startup, so the XIM server has to be
+    # registered before the game starts.
+    wait_for 50 xim_registered "$n" || log "warning: XIM server not visible on :$n"
+}
+
+# stop [DISPLAY_NUMBER] - all displays when omitted
+stop() {
+    local units pattern="${NAME}-*"
+    [[ -n "${1:-}" ]] && pattern="${NAME}-*-$1.service"
+    units=$(systemctl --user list-units --plain --no-legend "$pattern" 2>/dev/null | awk '{print $1}')
+    # shellcheck disable=SC2086
+    [[ -n "$units" ]] && systemctl --user stop $units 2>/dev/null
+    # The "*" (all displays) has to stay outside the quotes to be expanded.
+    rm -f "$RUNTIME_DIR"/ibus-${1:-*}.sock "$RUNTIME_DIR"/ibus-${1:-*}.address \
+        "$RUNTIME_DIR"/commit-${1:-*}.sock
+    log "stopped${1:+ display :$1}"
+}
+
+status() {
+    printf '%s %s\n' "$NAME" "$VERSION"
+    systemctl --user list-units --plain --no-legend --all "${NAME}-*" 2>/dev/null || true
+    local s
+    for s in "$RUNTIME_DIR"/ibus-*.sock; do
+        [[ -S "$s" ]] || continue
+        printf 'engine on %s: %s\n' "$s" \
+            "$(IBUS_ADDRESS="unix:path=$s" "$IBUS_CLI" engine 2>/dev/null || echo '?')"
+    done
+}
+
+display_arg() {
+    local d="${1:-${DISPLAY:-}}"
+    [[ -n "$d" ]] || { log "no display given and \$DISPLAY is not set"; exit 1; }
+    display_number "$d" || { log "invalid display: $d"; exit 1; }
+}
+
+run_wrapped() {
+    if [[ $# -eq 0 ]]; then
+        echo "usage: $NAME %command%   (in Steam launch options)" >&2
+        exit 2
+    fi
+    local n
+    if [[ -e "${CONFIG_DIR}/disabled" ]]; then
+        log "disabled (${CONFIG_DIR}/disabled exists); launching the game without it"
+        exec "$@"
+    fi
+    if ! in_game_mode || ! n=$(display_number "${DISPLAY:-}"); then
+        exec "$@"
+    fi
+
+    # Every running game on the display holds a shared lock; whoever exits
+    # last (and can therefore take it exclusively) stops the IME.
+    local users
+    mkdir -p "$RUNTIME_DIR"
+    exec {users}>"${RUNTIME_DIR}/users-${n}.lock"
+    if ! flock -s -w 30 "$users"; then
+        log "timed out waiting for the users lock; launching the game without it"
+        exec {users}>&-
+        exec "$@"
+    fi
+    if ! start "$n"; then
+        log "IME not available; launching the game without it"
+        exec {users}>&-
+        exec "$@"
+    fi
+
+    # Steam stops a game by signalling its whole process tree; carry on to
+    # the cleanup once the game is gone instead of dying with it.
+    trap ':' TERM INT HUP
+    XMODIFIERS="@im=${XIM_NAME}" "$@" {users}>&-
+    local rc=$?
+
+    if flock -x -n "$users"; then
+        stop "$n" >/dev/null 2>&1
+    fi
+    exit "$rc"
+}
+
+case "${1:-}" in
+    start)   shift; n=$(display_arg "${1:-}") && start "$n" ;;
+    stop)    stop ;;
+    status)  status; if [[ -e "${CONFIG_DIR}/disabled" ]]; then echo "launch wrapper: disabled"; fi ;;
+    disable) mkdir -p "$CONFIG_DIR" && touch "${CONFIG_DIR}/disabled" && echo "disabled" ;;
+    enable)  rm -f "${CONFIG_DIR}/disabled" && echo "enabled" ;;
+    keyboard) shift; exec /usr/bin/python3 "$KEYBOARD_SCRIPT" "$@" ;;
+    version|--version) echo "$NAME $VERSION" ;;
+    -h|--help|help)
+        sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;
+    *)       run_wrapped "$@" ;;
+esac

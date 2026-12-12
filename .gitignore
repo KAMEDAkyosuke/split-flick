@@ -3,3 +3,4 @@ DerivedData/
 xcuserdata/
 .DS_Store
 .claude/settings.local.json
+.claude/emacs-claude-log/
