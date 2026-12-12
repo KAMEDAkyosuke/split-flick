@@ -218,6 +218,14 @@ class Mozc:
         state.result = "".join(results) or None
         return state
 
+    def type_text(self, text):
+        """Put text into the preedit as it is (e.g. katakana, which the romaji
+        table cannot type): a SendKey with only a key string, which Mozc's
+        composer inserts unchanged. Returns the new State."""
+        if '"' in text or "\\" in text or "\n" in text:
+            raise ValueError(f"cannot send {text!r} as a key string")
+        return self.send(f'"{text}"')
+
     def close(self):
         try:
             self._call("DeleteSession", self.session)

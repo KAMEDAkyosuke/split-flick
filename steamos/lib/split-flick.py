@@ -22,23 +22,26 @@ Layout:
                   is empty); the character is typed when the stick returns
   L1 (hold)       symbols (tap = digit, as on a phone keypad)
   L2 (hold)       alphabet (phone keypad letters, a/A key)
-                  A character takes the mode that was held at any point
-                  while it was being typed, so letting go of L1/L2 a little
-                  before lifting the right thumb is fine.
+  R1 (hold)       shift: katakana instead of hiragana, capital letters
+                  A character takes the mode (and shift) that was held at any
+                  point while it was being typed, so letting go of L1/L2/R1 a
+                  little before lifting the right thumb is fine.
   X               cycle ゛ ゜ small kana / upper and lower case of the last
                   character (also one already typed into the game)
   B               backspace (in the game when nothing is being converted)
   Y               space
   R2              Enter in the game
 
-Conversion (Mozc, kana mode): kana go into a preedit first.
+Conversion (Mozc, kana mode): kana, katakana too, go into a preedit first.
   Y               convert, then next candidate
   左スティック    ← → move between segments, ↑ ↓ previous / next candidate
   十字キー ← →    make the focused segment one character shorter / longer
   R2              commit the conversion
   B               delete a kana, or cancel the conversion
 
-  right menu btn  commit any conversion and close
+  left small btn  commit any conversion and close (⧉ on a Steam Deck)
+  right small btn settings (☰ on a Steam Deck): D-pad ↑ ↓ choose, ← → change,
+                  ☰ or B close; kept in ~/.config/split-flick/settings.json
   L4+R4           close (a conversion in progress is kept)
 
 Usage: split-flick.py   (run in Game Mode; DISPLAY defaults to :0)
@@ -47,6 +50,7 @@ Usage: split-flick.py   (run in Game Mode; DISPLAY defaults to :0)
 import errno
 import fcntl
 import glob
+import json
 import math
 import os
 import socket
@@ -67,7 +71,13 @@ RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.get
 
 DEBUG = bool(os.environ.get("SPLIT_FLICK_DEBUG"))
 TOGGLE = sc.L4 | sc.R4
-SEND = sc.VIEW          # the right-hand small button (☰ on a Steam Deck)
+# The two small buttons, by place: as on an Xbox controller, the right one
+# (Menu, ☰) opens settings and the left one (View, ⧉) commits and closes.
+# controller.py names them as on the Steam Controller, where the right one is
+# VIEW.
+LEFT_SMALL = sc.MENU    # ⧉ on a Steam Deck
+RIGHT_SMALL = sc.VIEW   # ☰ on a Steam Deck
+SEND = LEFT_SMALL
 EVIOCGRAB = 0x40044590
 
 # Left trackpad keypads, one per mode. Each key holds five entries for the
@@ -107,6 +117,9 @@ KEYPADS = {"kana": KANA, "alpha": ALPHA, "symbol": SYMBOL}
 MODE_NAMES = {"kana": "かな", "alpha": "ABC", "symbol": "記号"}
 # L2 is analog: held once pulled past HIGH, released below LOW.
 L2_HIGH, L2_LOW = 20000, 8000
+# Haptic strength. On a Steam Deck 0 dB was not felt at all, while -12 and
+# -24 dB felt the same; -12 dB is used.
+HAPTIC_GAIN_DB = -12
 PAD_COLS, PAD_ROWS = 3, 4
 # Keep the current key until the thumb is this far (fraction of a key) past
 # its edge, so a thumb resting on a border does not flicker between keys.
@@ -149,6 +162,27 @@ def modify(ch, how):
     return table.get(base, ch)
 
 
+def katakana(text):
+    """Hiragana in text as katakana."""
+    return "".join(chr(ord(c) + 0x60) if "ぁ" <= c <= "ゖ" else c for c in text)
+
+
+def hiragana(text):
+    """Katakana in text as hiragana."""
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in text)
+
+
+def shifted(entry, mode):
+    """What an entry types (or shows) while R1 is held."""
+    if entry is None or entry in ACTIONS:
+        return entry
+    if mode == "kana":
+        return katakana(entry)
+    if mode == "alpha":
+        return entry.upper()
+    return entry
+
+
 def shown(entry):
     """How an entry is drawn on the right-hand cross or hexagon."""
     return {None: "", " ": "␣", ENTER: "⏎"}.get(entry, entry)
@@ -170,16 +204,49 @@ def flick_direction(start, end):
     return direction(dx, dy, dead=0, eight=False)
 
 
-# Only the middle LEFT_PAD_SPAN of the left trackpad is spread over the keypad
-# (the outer edges count as the outermost keys), so small thumb movements
-# are enough to move between keys.
-LEFT_PAD_SPAN = 0.5
+# Only the middle of the left trackpad (the "left_span" setting, 50% unless
+# changed) is spread over the keypad (the outer edges count as the outermost
+# keys), so small thumb movements are enough to move between keys.
+def left_pad_position(x, y, span):
+    """Like pad_position, scaled so the middle span (0..1) covers 0..1."""
+    m = (1 - span) / 2
+    return tuple(min(max((v - m) / span, 0.0), 0.999) for v in pad_position(x, y))
 
 
-def left_pad_position(x, y):
-    """Like pad_position, scaled so the middle LEFT_PAD_SPAN covers 0..1."""
-    m = (1 - LEFT_PAD_SPAN) / 2
-    return tuple(min(max((v - m) / LEFT_PAD_SPAN, 0.0), 0.999) for v in pad_position(x, y))
+# ---------------------------------------------------------------- settings
+
+SETTINGS_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                             "split-flick", "settings.json")
+# key: (label, default, minimum, maximum, step), all in percent
+SETTINGS = {
+    "size": ("キーボードの大きさ", 100, 70, 130, 10),
+    "left_span": ("子音の一覧の範囲", 50, 30, 100, 10),
+}
+
+
+def load_settings():
+    values = {k: v[1] for k, v in SETTINGS.items()}
+    try:
+        with open(SETTINGS_PATH) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return values
+    for k, (_label, _default, lo, hi, step) in SETTINGS.items():
+        v = saved.get(k) if isinstance(saved, dict) else None
+        if isinstance(v, int) and lo <= v <= hi and (v - lo) % step == 0:
+            values[k] = v
+    return values
+
+
+def save_settings(values):
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(values, f)
+        os.replace(tmp, SETTINGS_PATH)
+    except OSError as e:
+        print(f"cannot save settings: {e}", file=sys.stderr, flush=True)
 
 
 def pad_key(fx, fy, current=None):
@@ -338,6 +405,10 @@ class Keyboard:
         self.visible = False
         self.mode = "kana"          # from L1/L2 right now
         self.gesture_mode = "kana"  # what the current right-hand input types
+        self.gesture_shift = False  # R1 held during the current right-hand input
+        self.settings = load_settings()
+        self.settings_open = False
+        self.settings_item = 0      # index into SETTINGS while it is open
         self.l2_down = False
         self.r2_down = False
         self.key = (0, 0)       # keypad (row, col); starts on あ
@@ -374,6 +445,7 @@ class Keyboard:
         self.left_stick = "c"
         self.start_mozc()
 
+        self.device = None      # hidraw node the last input came from
         self.reader = sc.Reader()
         if not self.reader.fds:
             raise RuntimeError("no Steam Controller found")
@@ -383,9 +455,16 @@ class Keyboard:
     # -- input
 
     def on_input(self, fd, cond):
-        for _path, st in self.reader.read(0):
+        for path, st in self.reader.read(0):
+            self.device = path        # haptics go back to where input came from
             self.handle(st)
         return fd in self.reader.fds
+
+    def haptic(self, side, kind):
+        """As on the iPhone app: a tick on the left pad when the row changes,
+        a click on the right pad when a character is entered."""
+        if self.device:
+            self.reader.haptic(self.device, side, kind, HAPTIC_GAIN_DB)
 
     def handle(self, st):
         pressed = st.buttons & ~self.prev_buttons
@@ -399,6 +478,17 @@ class Keyboard:
         if not self.visible:
             return
 
+        if pressed & RIGHT_SMALL or (self.settings_open and pressed & sc.B):
+            self.settings_open = not self.settings_open
+            # A right-hand gesture in progress is dropped, not typed.
+            self.flick_start = self.flick_now = None
+            self.sector = None
+            self.win.queue_draw()
+            return
+        if self.settings_open:
+            self.handle_settings(pressed)
+            return
+
         changed = False
         if st.lt > L2_HIGH:
             self.l2_down = True
@@ -407,20 +497,27 @@ class Keyboard:
         mode = "symbol" if st.pressed(sc.L1) else "alpha" if self.l2_down else "kana"
         if mode != self.mode:
             self.mode, changed = mode, True
-        # A right-hand gesture in progress keeps the last non-kana mode it saw.
+        # A right-hand gesture in progress keeps the last non-kana mode it
+        # saw, and shift once R1 was held.
+        shift = st.pressed(sc.R1)
         if self.flick_start is not None or self.sector is not None:
             if mode != "kana":
                 self.gesture_mode = mode
+            shift = shift or self.gesture_shift
         else:
             self.gesture_mode = mode
+        if shift != self.gesture_shift:
+            self.gesture_shift, changed = shift, True
 
         if st.pressed(sc.LEFT_PAD_TOUCH):
-            touch = left_pad_position(st.lpad_x, st.lpad_y)
+            touch = left_pad_position(st.lpad_x, st.lpad_y, self.settings["left_span"] / 100)
             if DEBUG and (self.touch is None or
                           math.dist(touch, self.touch) > 0.05):
                 print(f"pad raw ({st.lpad_x}, {st.lpad_y}) -> ({touch[0]:.2f}, {touch[1]:.2f})",
                       flush=True)
             key = pad_key(*touch, self.key)
+            if key != self.key:
+                self.haptic("left", "tick")
             if key != self.key or self.touch is None or math.dist(touch, self.touch) > 0.02:
                 self.key, self.touch, changed = key, touch, True
         elif self.touch is not None:
@@ -484,16 +581,44 @@ class Keyboard:
         if changed:
             self.win.queue_draw()
 
+    def handle_settings(self, pressed):
+        """D-pad ↑ ↓ chooses a setting, ← → changes it (saved at once)."""
+        keys = list(SETTINGS)
+        if pressed & sc.DPAD_UP:
+            self.settings_item = (self.settings_item - 1) % len(keys)
+        if pressed & sc.DPAD_DOWN:
+            self.settings_item = (self.settings_item + 1) % len(keys)
+        delta = (1 if pressed & sc.DPAD_RIGHT else 0) - (1 if pressed & sc.DPAD_LEFT else 0)
+        if delta:
+            key = keys[self.settings_item]
+            _label, _default, lo, hi, step = SETTINGS[key]
+            value = min(max(self.settings[key] + delta * step, lo), hi)
+            if value != self.settings[key]:
+                self.settings[key] = value
+                save_settings(self.settings)
+        if pressed & (sc.DPAD_UP | sc.DPAD_DOWN | sc.DPAD_LEFT | sc.DPAD_RIGHT):
+            self.win.queue_draw()
+
     def key_at(self, r, c, mode=None):
         return KEYPADS[mode or self.gesture_mode][r][c]
 
     def row_chars(self):
         return self.key_at(*self.key)["chars"]
 
+    def shown_chars(self):
+        """The current row as the right hand would type it now."""
+        chars = self.row_chars()
+        if self.gesture_shift:
+            chars = [shifted(c, self.gesture_mode) for c in chars]
+        return chars
+
     def choose(self, sector):
         entry = self.row_chars()[sector]
         if entry is None:
             return
+        if self.gesture_shift:
+            entry = shifted(entry, self.gesture_mode)
+        self.haptic("right", "click")
         if entry in ACTIONS:
             self.modify_last(entry)
         else:
@@ -556,15 +681,23 @@ class Keyboard:
             self.mozc_send("enter")
 
     def type(self, ch):
-        if self.mozc and self.gesture_mode == "kana" and mozc_client.romaji(ch):
+        if self.mozc and self.gesture_mode == "kana" and (
+                mozc_client.romaji(ch) or hiragana(ch) != ch):
             try:
-                self.apply(self.mozc.type_kana(ch))
+                self.apply(self.mozc_kana(ch))
             except Exception as e:  # noqa: BLE001
                 self.mozc_failed(e)
                 self.commit(ch)
             return
         self.commit_conversion()
         self.commit(ch)
+
+    def mozc_kana(self, ch):
+        """Put a kana into the preedit: hiragana as romaji keys, katakana
+        (which the romaji table cannot type) as it is."""
+        if mozc_client.romaji(ch):
+            return self.mozc.type_kana(ch)
+        return self.mozc.type_text(ch)
 
     def enter(self):
         """R2: commit the conversion, or press Enter in the game."""
@@ -588,19 +721,24 @@ class Keyboard:
     def modify_last(self, how):
         """゛ ゜ 小 / a/A on the last character; how=None cycles (X)."""
         def change(ch):
+            # Katakana are changed as their hiragana.
+            kata = hiragana(ch) != ch
+            ch = hiragana(ch)
             if how is None:
-                return NEXT.get(ch) or ch.swapcase()
-            return ch.swapcase() if how == CASE else modify(ch, how)
+                new = NEXT.get(ch) or ch.swapcase()
+            else:
+                new = ch.swapcase() if how == CASE else modify(ch, how)
+            return katakana(new) if kata else new
 
         if self.composing:
             pre = self.conv.preedit
             if self.converting or not pre or self.conv.cursor != len(pre):
                 return
             new = change(pre[-1])
-            if new != pre[-1] and mozc_client.romaji(new):
+            if new != pre[-1] and (mozc_client.romaji(new) or hiragana(new) != new):
                 try:
                     self.mozc.send("backspace")
-                    self.apply(self.mozc.type_kana(new))
+                    self.apply(self.mozc_kana(new))
                 except Exception as e:  # noqa: BLE001
                     self.mozc_failed(e)
         elif self.last_char:
@@ -626,6 +764,7 @@ class Keyboard:
 
     def hide(self):
         self.visible = False
+        self.settings_open = False
         self.grabber.release()
         self.set_overlay(False)
 
@@ -640,45 +779,61 @@ class Keyboard:
         if not self.visible:
             return True
 
-        # Three columns, about a quarter of the screen high: the left-pad
-        # keypad, the text with candidates, the right-hand cross.
+        # Three columns: the left trackpad with the keypad, the text with
+        # candidates, the right trackpad with the flick cross. Both pads are
+        # drawn as squares of the same size, and the keypad covers the middle
+        # of the left one ("left_span"), as the thumb does on the trackpad.
         u = self.height / 800.0              # layout unit: 1 px on a 1280x800 screen
-        pw, ph = 980 * u, 196 * u
-        px, py = (self.width - pw) / 2, self.height - ph - 24 * u
+        scale = self.settings["size"] / 100
         pad = 16 * u
-        cell = (ph - 2 * pad) / PAD_ROWS
+        pw = min(self.width - 48 * u, 1200 * u * scale)
+        # a trackpad; never so large that the middle column or the game goes
+        side = min(280 * u * scale, (pw - 2 * pad - 40 * u - 240 * u) / 2, self.height * 0.55)
+        ph = side + 2 * pad
+        px, py = (self.width - pw) / 2, self.height - ph - 24 * u
         self.rect(cr, px, py, pw, ph, 14 * u, (0.08, 0.09, 0.11, 0.88))
+        lx, ly = px + pad, py + pad          # left trackpad
+        rx = px + pw - pad - side            # right trackpad
+        for x in (lx, rx):
+            self.pad_surface(cr, x, ly, side, u)
 
-        # left: trackpad keypad
-        gx, gy = px + pad, py + pad
+        # left: keypad over the middle of the trackpad
+        kw = side * self.settings["left_span"] / 100
+        gx, gy = lx + (side - kw) / 2, ly + (side - kw) / 2
+        cw, ch = kw / PAD_COLS, kw / PAD_ROWS
         current = self.key_at(*self.key)
         for r in range(PAD_ROWS):
             for c in range(PAD_COLS):
                 k = self.key_at(r, c)
-                x, y = gx + c * cell, gy + r * cell
-                self.rect(cr, x + 0.05 * cell, y + 0.05 * cell, 0.9 * cell, 0.9 * cell, 0.13 * cell,
+                x, y = gx + c * cw, gy + r * ch
+                self.rect(cr, x + 0.04 * cw, y + 0.04 * ch, 0.92 * cw, 0.92 * ch, 0.15 * ch,
                           (0.35, 0.55, 1, 0.9) if k is current else (1, 1, 1, 0.10))
                 lab = k["label"]
-                size = 0.44 if len(lab) == 1 else 0.32 if len(lab) <= 3 else 0.26
-                self.label(cr, lab, x + cell / 2, y + cell / 2, size * cell, (1, 1, 1, 1))
+                if self.gesture_shift and lab != CASE:
+                    lab = shifted(lab, self.gesture_mode)
+                size = 0.58 if len(lab) == 1 else 0.42 if len(lab) <= 3 else 0.34
+                self.label(cr, lab, x + cw / 2, y + ch / 2, size * ch, (1, 1, 1, 1))
         if self.touch:
-            tx, ty = gx + self.touch[0] * PAD_COLS * cell, gy + self.touch[1] * PAD_ROWS * cell
-            cr.arc(tx, ty, 5 * u, 0, 2 * math.pi)
-            cr.set_source_rgba(1, 0.85, 0.3, 0.95)
-            cr.fill()
+            self.dot(cr, gx + self.touch[0] * kw, gy + self.touch[1] * kw, u)
 
-        # right: flick cross, or the hexagon while the right stick is used
-        reach = 1.62 * cell                  # from the centre to the outer edge
-        cx, cy = px + pw - pad - reach, py + ph / 2
-        chars = self.row_chars()
+        # right: flick cross (a third of the trackpad per cell), or the
+        # hexagon while the right stick is used
+        cell = side / 3
+        cx, cy = rx + side / 2, ly + side / 2
+        chars = self.shown_chars()
         if self.sector is None:
             self.draw_flick(cr, chars, cx, cy, cell, u)
+            if self.flick_now is not None:
+                self.dot(cr, rx + self.flick_now[0] * side, ly + self.flick_now[1] * side, u)
         else:
-            self.draw_hexagon(cr, chars, cx, cy, cell, u)
+            self.draw_hexagon(cr, chars, cx, cy, cell * 0.9, u)
 
         # middle: text being converted and candidates
-        mx0 = gx + PAD_COLS * cell + 20 * u
-        mw = (cx - reach - 20 * u) - mx0
+        mx0 = lx + side + 20 * u
+        mw = (rx - 20 * u) - mx0
+        if self.settings_open:
+            self.draw_settings(cr, mx0, py + pad, mw, side, u)
+            return True
         ty = py + pad + 23 * u
         self.rect(cr, mx0, py + pad, mw, 46 * u, 8 * u, (1, 1, 1, 0.08))
         x = mx0 + 12 * u
@@ -700,6 +855,24 @@ class Keyboard:
             self.label(cr, self.message, mx0 + mw / 2, py + pad + 72 * u, 14 * u, (1, 0.6, 0.5, 1))
 
         return True
+
+    def draw_settings(self, cr, x, y, width, height, u):
+        self.rect(cr, x, y, width, height, 10 * u, (1, 1, 1, 0.08))
+        self.label(cr, "設定", x + 16 * u, y + 26 * u, 20 * u, (1, 1, 1, 1), anchor="w")
+        row_h = 52 * u
+        for i, (key, (label, default, lo, hi, _step)) in enumerate(SETTINGS.items()):
+            ry = y + 64 * u + i * row_h
+            if i == self.settings_item:
+                self.rect(cr, x + 8 * u, ry, width - 16 * u, row_h - 8 * u, 8 * u,
+                          (0.35, 0.55, 1, 0.9))
+            cy = ry + (row_h - 8 * u) / 2
+            self.label(cr, label, x + 20 * u, cy, 17 * u, (1, 1, 1, 1), anchor="w")
+            value = self.settings[key]
+            text = ("◀ " if value > lo else "   ") + f"{value}%" + (" ▶" if value < hi else "   ")
+            w = self.label_width(cr, text, 17 * u)
+            self.label(cr, text, x + width - 20 * u - w, cy, 17 * u, (1, 1, 1, 1), anchor="w")
+        self.label(cr, "十字キー ↑↓ 選ぶ　←→ 変える　☰ / B 閉じる", x + width / 2,
+                   y + height - 20 * u, 13 * u, (1, 1, 1, 0.6))
 
     def draw_candidates(self, cr, x, y, width, u):
         """One row of candidates around the focused one."""
@@ -754,14 +927,33 @@ class Keyboard:
         cr.set_source_rgba(*rgba)
         cr.fill()
 
+    def pad_surface(self, cr, x, y, side, u):
+        """A trackpad: a faint square with an outline."""
+        self.rect(cr, x, y, side, side, 18 * u, (1, 1, 1, 0.03))
+        self.rounded(cr, x + u, y + u, side - 2 * u, side - 2 * u, 17 * u)
+        cr.set_source_rgba(1, 1, 1, 0.22)
+        cr.set_line_width(2 * u)
+        cr.stroke()
+
     @staticmethod
-    def rect(cr, x, y, w, h, r, rgba):
+    def dot(cr, x, y, u):
+        """Where a thumb is on a trackpad."""
+        cr.arc(x, y, 6 * u, 0, 2 * math.pi)
+        cr.set_source_rgba(1, 0.85, 0.3, 0.95)
+        cr.fill()
+
+    @staticmethod
+    def rounded(cr, x, y, w, h, r):
         cr.new_sub_path()
         cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
         cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
         cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
         cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
         cr.close_path()
+
+    @classmethod
+    def rect(cls, cr, x, y, w, h, r, rgba):
+        cls.rounded(cr, x, y, w, h, r)
         cr.set_source_rgba(*rgba)
         cr.fill()
 

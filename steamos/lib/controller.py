@@ -10,8 +10,15 @@ were checked against the devices.
 
 States use the Steam Controller's button bits for both; the Steam Deck's
 buttons are mapped to the ones in the same place.
+
+Reader.haptic() makes a trackpad tick or click. On a Steam Deck this is the
+ID_TRIGGER_HAPTIC_CMD feature report (MsgTriggerHaptic in SDL), whose left and
+right are swapped (as in the kernel's hid-steam for the haptic pulse report);
+on a Steam Controller it is the ID_OUT_REPORT_HAPTIC_COMMAND output report
+(MsgHapticCommand), sent as SDL defines it but not yet tried on a controller.
 """
 
+import fcntl
 import glob
 import os
 import select
@@ -57,9 +64,29 @@ L2_CLICK = 0x08000000
 RIGHT_GRIP_TOUCH = 0x10000000
 LEFT_GRIP_TOUCH = 0x20000000
 
+# Haptics (SDL: controller_constants.h, controller_structs.h)
+ID_TRIGGER_HAPTIC_CMD = 0xEA              # Steam Deck, feature report
+ID_OUT_REPORT_HAPTIC_COMMAND = 0x82       # Steam Controller, output report
+HAPTIC_TICK, HAPTIC_CLICK = 1, 2          # haptic_type_t
+# side for each, by the pad that is felt; checked on a Deck, which swaps them
+_DECK_SIDE = {"left": 0x02, "right": 0x01}
+_TRITON_SIDE = {"left": 0x01, "right": 0x02}
+# MsgTriggerHaptic: side, cmd, ui_intensity, dBgain, freq, dur_ms,
+# noise_intensity, lfo_freq, lfo_depth, rand_tone_gain, script_id,
+# lss_start_freq, lss_end_freq
+_TRIGGER_HAPTIC = struct.Struct("<BBBbHhHHBBBHH")
+FEATURE_REPORT_BYTES = 64
+
+
+def _hidiocsfeature(length):
+    return (3 << 30) | (length << 16) | (ord("H") << 8) | 0x06
+
+
 BUTTON_NAMES = {v: k for k, v in globals().items()
                 if k.isupper() and isinstance(v, int) and k not in
-                ("VALVE", "REPORT_STATE", "DECK_REPORT_TYPE") and v and not v & (v - 1)}
+                ("VALVE", "REPORT_STATE", "DECK_REPORT_TYPE", "ID_TRIGGER_HAPTIC_CMD",
+                 "ID_OUT_REPORT_HAPTIC_COMMAND", "HAPTIC_TICK", "HAPTIC_CLICK",
+                 "FEATURE_REPORT_BYTES") and v and not v & (v - 1)}
 
 # report id, seq, buttons, triggers L/R, sticks LX LY RX RY,
 # left pad X Y pressure, right pad X Y pressure
@@ -149,7 +176,12 @@ def parse(report):
 
 def find_devices():
     """hidraw nodes of a Steam Controller (or its dongle) or a Steam Deck."""
-    found = []
+    return list(find_products())
+
+
+def find_products():
+    """{hidraw node: USB product id} of Steam Controllers and Steam Decks."""
+    found = {}
     for node in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
         try:
             with open(os.path.join(node, "device", "uevent")) as f:
@@ -162,7 +194,7 @@ def find_devices():
             continue
         vendor, product = int(parts[1], 16), int(parts[2], 16)
         if vendor == VALVE and product in TRITON_PRODUCTS | DECK_PRODUCTS:
-            found.append("/dev/" + os.path.basename(node))
+            found["/dev/" + os.path.basename(node)] = product
     return found
 
 
@@ -172,12 +204,39 @@ class Reader:
 
     def __init__(self, paths=None):
         self.fds = {}
-        for p in paths or find_devices():
-            try:
-                self.fds[os.open(p, os.O_RDONLY | os.O_NONBLOCK)] = p
-            except OSError:
-                pass
+        self.products = find_products()
+        for p in paths or list(self.products):
+            # Writing is only needed for haptics; read-only still works.
+            for flags in (os.O_RDWR, os.O_RDONLY):
+                try:
+                    self.fds[os.open(p, flags | os.O_NONBLOCK)] = p
+                    break
+                except OSError:
+                    pass
         self.states = {}
+
+    def haptic(self, path, side, kind, gain_db=-12):
+        """Tick or click ("tick" / "click") the "left" or "right" trackpad of
+        the device at path. Returns False if it could not be sent."""
+        fd = next((f for f, p in self.fds.items() if p == path), None)
+        product = self.products.get(path)
+        cmd = {"tick": HAPTIC_TICK, "click": HAPTIC_CLICK}[kind]
+        try:
+            if product in DECK_PRODUCTS:
+                payload = _TRIGGER_HAPTIC.pack(_DECK_SIDE[side], cmd, 0, gain_db,
+                                               0, 0, 0, 0, 0, 0, 0, 0, 0)
+                # report id 0, then the header (type, length) and the message
+                msg = bytes([0, ID_TRIGGER_HAPTIC_CMD, len(payload)]) + payload
+                buf = msg + bytes(FEATURE_REPORT_BYTES + 1 - len(msg))
+                fcntl.ioctl(fd, _hidiocsfeature(len(buf)), buf)
+            elif product in TRITON_PRODUCTS:
+                os.write(fd, struct.pack("<BBBb", ID_OUT_REPORT_HAPTIC_COMMAND,
+                                         _TRITON_SIDE[side], cmd, gain_db))
+            else:
+                return False
+        except (OSError, TypeError):
+            return False
+        return True
 
     def fileno_list(self):
         return list(self.fds)
