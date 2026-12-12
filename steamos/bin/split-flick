@@ -11,9 +11,13 @@
 # unix socket, and Wine delivers it as an IME result string, which the game
 # reads as Unicode. The game's own keys are left alone.
 #
+# The launch wrapper also starts the keyboard (one for all games, drawn as a
+# gamescope overlay on Steam's display) and stops it once the last game that
+# uses split-flick has exited.
+#
 # Usage:
 #   Steam launch options:  /home/deck/.local/bin/split-flick %command%
-#   split-flick keyboard [--show]   run the keyboard (in Game Mode)
+#   split-flick keyboard [--show]   run the keyboard by hand (in Game Mode)
 #   split-flick start [DISPLAY] | stop | status | enable | disable | version
 #
 # `disable` makes the launch wrapper a no-op (for comparing behaviour without
@@ -41,6 +45,7 @@ fi
 readonly LIB_DIR
 readonly ENGINE_BIN="${LIB_DIR}/split-flick-commit-engine"
 readonly KEYBOARD="${LIB_DIR}/split-flick-keyboard"
+readonly KEYBOARD_UNIT="${NAME}-keyboard"
 
 readonly RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${NAME}"
 readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/${NAME}"
@@ -113,6 +118,40 @@ run_unit() {
         --property=PartOf=gamescope-session.target "$@"
 }
 
+# The display the keyboard draws on: Steam's own (gamescope's first Xwayland),
+# not the game's.
+overlay_display() {
+    local d="" pid
+    pid=$(pgrep -u "$(id -u)" -x steam | head -n 1)
+    [[ -n "$pid" ]] && d=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^DISPLAY=//p')
+    printf '%s' "${SPLIT_FLICK_OVERLAY_DISPLAY:-${d:-:0}}"
+}
+
+start_keyboard() {
+    unit_active "$KEYBOARD_UNIT" && return 0
+    [[ -x "$KEYBOARD" ]] || { log "missing $KEYBOARD"; return 1; }
+    local d
+    d=$(overlay_display)
+    run_unit "$KEYBOARD_UNIT" \
+        --property=Restart=on-failure --property=RestartSec=1 \
+        --setenv=DISPLAY="$d" \
+        ${SPLIT_FLICK_DEBUG:+--setenv=SPLIT_FLICK_DEBUG=1} \
+        "$(readlink -f "$KEYBOARD")" \
+        || { log "failed to start the keyboard"; return 1; }
+    log "started keyboard on display $d"
+}
+
+# Once no display has a game using split-flick (no engine left), the keyboard
+# goes too.
+stop_keyboard_if_unused() {
+    local engines
+    engines=$(systemctl --user list-units --plain --no-legend "${NAME}-engine-*.service" 2>/dev/null)
+    [[ -n "$engines" ]] && return 0
+    unit_active "$KEYBOARD_UNIT" || return 0
+    systemctl --user stop "$KEYBOARD_UNIT.service" 2>/dev/null
+    log "stopped keyboard"
+}
+
 start() {
     # Two games launched at once would both try to create the same units.
     local lock
@@ -182,6 +221,10 @@ start_locked() {
     # Wine opens the input method once at startup, so the XIM server has to be
     # registered before the game starts.
     wait_for 50 xim_registered "$n" || log "warning: XIM server not visible on :$n"
+
+    # Text can still be typed without the keyboard (e.g. a USB keyboard), so a
+    # failure here does not stop the game from getting the IME.
+    start_keyboard || true
 }
 
 # stop [DISPLAY_NUMBER] - all displays when omitted
@@ -256,6 +299,7 @@ run_wrapped() {
 
     if flock -x -n "$users"; then
         stop "$n" >/dev/null 2>&1
+        stop_keyboard_if_unused
     fi
     exit "$rc"
 }
