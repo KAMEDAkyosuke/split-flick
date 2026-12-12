@@ -14,7 +14,7 @@ SteamOS のゲームモードで、Steam Deck 本体のコントローラーか 
    curl -fsSL https://raw.githubusercontent.com/KAMEDAkyosuke/split-flick/main/steamos/install.sh | bash
    ```
 
-   かな漢字変換に使う Mozc のビルドも行うため、数分かかります（ダウンロードは約 2 GB で、終わったら消します）。Mozc のビルドに失敗しても、変換を除けば使えます。
+   キーボード本体と、かな漢字変換に使う Mozc を podman のコンテナでビルドするため、数分かかります（ダウンロードはそれぞれ約 1 GB と約 2 GB で、終わったら消します）。Mozc のビルドに失敗しても、変換を除けば使えます。
 
 3. Steam でゲームを右クリック → **「プロパティ」** を開き、**「起動オプション」** に次を貼り付けます。
 
@@ -72,12 +72,12 @@ Proton ゲームには、日本語をキーを押したことにして送ると�
 そこで `split-flick %command%` は、ゲームモードでゲームを起動するときに次を行います。
 
 1. ゲーム専用の ibus-daemon を起動する（Steam 自身の ibus とはソケット・D-Bus・dconf 設定を分ける）
-2. 文字をゲームに渡すエンジン（`lib/commit-engine.py`）を起動して選ぶ
+2. 文字をゲームに渡すエンジン（`split-flick-commit-engine`）を起動して選ぶ
 3. ibus-x11 を XIM サーバー `split-flick` として起動し、登録を待つ（Wine は起動時にしか XIM に接続しないため）
 4. `XMODIFIERS=@im=split-flick` を設定してゲームを起動する
 5. ゲームが終了したら、同じ画面でほかに使っているゲームがなければ 1〜3 を停止する
 
-キーボードは、打ち終えた文字を Unix ソケットでエンジンに渡します。エンジンはそれを IME の確定文字列としてゲームに渡すので、ゲームは Unicode のまま受け取ります。ゲーム自身のキー入力には手を加えません。
+キーボード（`keyboard/`、Rust）は、hidraw からコントローラーを読み、X11 に直接描いて gamescope の外部オーバーレイとして表示します。エンジンも同じく Rust で、ibus-daemon とは D-Bus で直接話します。どちらも GTK や Python には頼らない静的リンクのプログラムです。打ち終えた文字は、Unix ソケットでエンジンに渡します。エンジンはそれを IME の確定文字列としてゲームに渡すので、ゲームは Unicode のまま受け取ります。ゲーム自身のキー入力には手を加えません。
 
 かな漢字変換は Mozc の `mozc_emacs_helper` で行います。インストール時に podman のコンテナでビルドし、キーボード専用の設定で動かします。
 

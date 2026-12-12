@@ -11,20 +11,30 @@ PREFIX="${HOME}/.local"
 # Paths in this folder; files under lib/ are installed into lib/split-flick/.
 FILES=(
     "bin/split-flick"
-    "lib/commit-engine.py"
-    "lib/split-flick.py"
-    "lib/controller.py"
-    "lib/mozc_client.py"
+    "lib/build-keyboard.sh"
     "lib/build-mozc.sh"
     "lib/mozc/mozc-helper-wrapper"
+)
+# The keyboard's sources, built here into lib/split-flick/split-flick-keyboard.
+KEYBOARD_FILES=(
+    "keyboard/Cargo.toml"
+    "keyboard/Cargo.lock"
+    "keyboard/src/controller.rs"
+    "keyboard/src/keyboard.rs"
+    "keyboard/src/keys.rs"
+    "keyboard/src/main.rs"
+    "keyboard/src/mozc.rs"
+    "keyboard/src/render.rs"
+    "keyboard/src/system.rs"
+    "keyboard/src/x11.rs"
+    "keyboard/src/bin/split-flick-commit-engine.rs"
 )
 
 missing=()
 for f in /usr/bin/ibus-daemon /usr/lib/ibus/ibus-x11 /usr/bin/ibus /usr/bin/dbus-run-session; do
     [[ -x "$f" ]] || missing+=("$f")
 done
-python3 -c 'import gi; gi.require_version("IBus", "1.0"); gi.require_version("Gtk", "3.0")' 2>/dev/null \
-    || missing+=("python3 IBus/GTK bindings")
+command -v podman >/dev/null || missing+=("podman")
 if ((${#missing[@]})); then
     echo "split-flick: required components are missing: ${missing[*]}" >&2
     echo "This tool relies on the ibus packages shipped with SteamOS." >&2
@@ -40,7 +50,7 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-for f in "${FILES[@]}"; do
+for f in "${FILES[@]}" "${KEYBOARD_FILES[@]}"; do
     mkdir -p "$tmp/$(dirname "$f")"
     if [[ -n "$src_dir" && -f "$src_dir/$f" ]]; then
         cp "$src_dir/$f" "$tmp/$f"
@@ -49,19 +59,33 @@ for f in "${FILES[@]}"; do
     fi
 done
 for f in "${FILES[@]}"; do
-    mode=755
-    [[ "$f" == */controller.py || "$f" == */mozc_client.py ]] && mode=644
     dest="$f"
     [[ "$f" == lib/* ]] && dest="lib/split-flick/${f#lib/}"
-    install -D -m "$mode" "$tmp/$f" "$PREFIX/$dest"
+    install -D -m 755 "$tmp/$f" "$PREFIX/$dest"
 done
+LIB="$PREFIX/lib/split-flick"
+# the Python keyboard and engine of earlier versions
+rm -rf "$LIB/split-flick.py" "$LIB/controller.py" "$LIB/mozc_client.py" "$LIB/commit-engine.py" \
+    "$LIB/__pycache__"
+
+# The keyboard and the engine are built only when their sources changed.
+want="$(cd "$tmp" && sha256sum "${KEYBOARD_FILES[@]}" | sha256sum | cut -d" " -f1)"
+if [[ -x "$LIB/split-flick-keyboard" && "$(cat "$LIB/KEYBOARD_VERSION" 2>/dev/null)" == "$want" ]]; then
+    echo "The keyboard is up to date."
+else
+    echo "Building the keyboard and its engine. This takes a few minutes and downloads about 1 GB (removed afterwards)."
+    if ! "$LIB/build-keyboard.sh" "$tmp/keyboard" "$LIB"; then
+        echo "split-flick: the keyboard could not be built." >&2
+        exit 1
+    fi
+    echo "$want" >"$LIB/KEYBOARD_VERSION"
+fi
 
 TARGET="$PREFIX/bin/split-flick"
 echo "Installed: $TARGET ($("$TARGET" version))"
 
 # The keyboard converts kana to kanji with Mozc, built here. Without it the
 # keyboard still types kana, letters and symbols.
-LIB="$PREFIX/lib/split-flick"
 MOZC_DIR="$LIB/mozc"
 want="$(sed -n 's/^readonly MOZC_COMMIT="\(.*\)"$/\1/p' "$LIB/build-mozc.sh")"
 if [[ -x "$MOZC_DIR/mozc_server" && -x "$MOZC_DIR/mozc_emacs_helper" \

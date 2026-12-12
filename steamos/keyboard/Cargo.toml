@@ -1,0 +1,20 @@
+[package]
+name = "split-flick-keyboard"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Japanese keyboard for SteamOS Game Mode, typed with a Steam Controller or a Steam Deck, and the IBus engine that commits its text"
+
+[dependencies]
+ab_glyph = "0.2"
+libc = "0.2"
+memmap2 = "0.9"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+x11rb = { version = "0.14", default-features = false }
+zbus = "5"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

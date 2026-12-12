@@ -1,6 +1,6 @@
 # split-flick の配列
 
-左手で行を選び、右手のフリックで段を選んで 1 文字を打つ入力方式です。SteamOS のキーボード（[`steamos/lib/split-flick.py`](../steamos/lib/split-flick.py)）と iPhone の練習アプリ（[`ios/SplitFlick/Kana.swift`](../ios/SplitFlick/Kana.swift)、[`ios/SplitFlick/TouchPad.swift`](../ios/SplitFlick/TouchPad.swift)）は、この文書の配列と数値で揃えます。どちらかを変えるときは、もう一方とこの文書も変えます。
+左手で行を選び、右手のフリックで段を選んで 1 文字を打つ入力方式です。SteamOS のキーボード（[`steamos/keyboard/src/keys.rs`](../steamos/keyboard/src/keys.rs)、[`steamos/keyboard/src/keyboard.rs`](../steamos/keyboard/src/keyboard.rs)）と iPhone の練習アプリ（[`ios/SplitFlick/Kana.swift`](../ios/SplitFlick/Kana.swift)、[`ios/SplitFlick/TouchPad.swift`](../ios/SplitFlick/TouchPad.swift)）は、この文書の配列と数値で揃えます。どちらかを変えるときは、もう一方とこの文書も変えます。
 
 ## 左パッド：行を選ぶ
 

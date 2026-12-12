@@ -1,11 +1,12 @@
 #!/bin/bash
 # split-flick - run a Proton game so the split-flick keyboard can type into it.
 #
-# The keyboard (lib/split-flick.py) cannot type Japanese as key presses:
+# The keyboard (lib/split-flick-keyboard, built from keyboard/) cannot type
+# Japanese as key presses:
 # Wine passes such characters on as plain WM_CHAR, which some games (e.g.
 # Diablo IV) read through the ANSI code page, so they arrive as "?" or
 # garbage. Instead, this wrapper runs a private IBus daemon on the game's
-# Xwayland display with a small engine (lib/commit-engine.py) and exposes it to
+# Xwayland display with a small engine (lib/split-flick-commit-engine) and exposes it to
 # the game over XIM. The keyboard hands finished text to the engine through a
 # unix socket, and Wine delivers it as an IME result string, which the game
 # reads as Unicode. The game's own keys are left alone.
@@ -38,8 +39,8 @@ else
     LIB_DIR="${SELF_DIR}/../lib"
 fi
 readonly LIB_DIR
-readonly ENGINE_SCRIPT="${LIB_DIR}/commit-engine.py"
-readonly KEYBOARD_SCRIPT="${LIB_DIR}/split-flick.py"
+readonly ENGINE_BIN="${LIB_DIR}/split-flick-commit-engine"
+readonly KEYBOARD="${LIB_DIR}/split-flick-keyboard"
 
 readonly RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${NAME}"
 readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/${NAME}"
@@ -66,11 +67,9 @@ in_game_mode() {
 
 have_dependencies() {
     local f
-    for f in "$IBUS_DAEMON" "$IBUS_X11" "$IBUS_CLI" "$DBUS_RUN_SESSION" "$ENGINE_SCRIPT"; do
+    for f in "$IBUS_DAEMON" "$IBUS_X11" "$IBUS_CLI" "$DBUS_RUN_SESSION" "$ENGINE_BIN"; do
         [[ -e "$f" ]] || { log "missing $f"; return 1; }
     done
-    python3 -c 'import gi; gi.require_version("IBus", "1.0")' 2>/dev/null \
-        || { log "python3 IBus bindings are not available"; return 1; }
 }
 
 ibus_address() { printf 'unix:path=%s/ibus-%s.sock' "$RUNTIME_DIR" "$1"; }
@@ -102,24 +101,7 @@ engine_selected() {
 # XIM_SERVERS on the root window keeps names of servers that have exited, so
 # check that the server's selection actually has an owner.
 xim_registered() {
-    DISPLAY=":$1" python3 - "@server=${XIM_NAME}" <<'EOF_PY'
-import ctypes, os, sys
-x11 = ctypes.CDLL("libX11.so.6")
-x11.XOpenDisplay.restype = ctypes.c_void_p
-x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-x11.XInternAtom.restype = ctypes.c_ulong
-x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-x11.XGetSelectionOwner.restype = ctypes.c_ulong
-x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-dpy = x11.XOpenDisplay(os.environ["DISPLAY"].encode())
-if not dpy:
-    sys.exit(1)
-atom = x11.XInternAtom(dpy, sys.argv[1].encode(), 1)
-owner = x11.XGetSelectionOwner(dpy, atom) if atom else 0
-x11.XCloseDisplay(dpy)
-sys.exit(0 if owner else 1)
-EOF_PY
+    DISPLAY=":$1" "$ENGINE_BIN" --xim-registered "@server=${XIM_NAME}"
 }
 
 # run_unit UNIT [systemd-run options...] -- COMMAND...
@@ -180,7 +162,7 @@ start_locked() {
             --setenv=IBUS_ADDRESS="$addr" \
             --setenv=SPLIT_FLICK_COMMIT_SOCKET="${RUNTIME_DIR}/commit-${n}.sock" \
             ${SPLIT_FLICK_DEBUG:+--setenv=SPLIT_FLICK_DEBUG=1} \
-            /usr/bin/python3 "$(readlink -f "$ENGINE_SCRIPT")" \
+            "$(readlink -f "$ENGINE_BIN")" \
             || { log "failed to start $eunit"; return 1; }
         wait_for 50 engine_selected "$addr" \
             || { log "engine $ENGINE did not become active"; return 1; }
@@ -280,7 +262,7 @@ case "${1:-}" in
     status)  status; if [[ -e "${CONFIG_DIR}/disabled" ]]; then echo "launch wrapper: disabled"; fi ;;
     disable) mkdir -p "$CONFIG_DIR" && touch "${CONFIG_DIR}/disabled" && echo "disabled" ;;
     enable)  rm -f "${CONFIG_DIR}/disabled" && echo "enabled" ;;
-    keyboard) shift; exec /usr/bin/python3 "$KEYBOARD_SCRIPT" "$@" ;;
+    keyboard) shift; exec "$KEYBOARD" "$@" ;;
     version|--version) echo "$NAME $VERSION" ;;
     -h|--help|help)
         sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;
