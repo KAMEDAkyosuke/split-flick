@@ -137,15 +137,6 @@ impl Canvas {
         self.fill(PathBuilder::from_circle(x, y, r), rgba);
     }
 
-    pub fn polygon(&mut self, points: &[(f32, f32)], rgba: Rgba) {
-        let mut pb = PathBuilder::new();
-        for (i, &(x, y)) in points.iter().enumerate() {
-            if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
-        }
-        pb.close();
-        self.fill(pb.finish(), rgba);
-    }
-
     pub fn label_width(&self, text: &str, size: f32) -> f32 {
         let size = size.round();
         text.chars().map(|c| {

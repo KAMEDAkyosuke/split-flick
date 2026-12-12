@@ -19,9 +19,8 @@ pub enum Mode {
     Symbol,
 }
 
-/// A key of the left-hand keypad: five entries for the right hand (tap, or up
-/// on the hexagon, then ← い ↑ う → え ↓ お, clockwise on the hexagon), None
-/// leaving a slot empty.
+/// A key of the left-hand keypad: five entries for the right hand (tap, then
+/// ← い ↑ う → え ↓ お), None leaving a slot empty.
 pub struct Key {
     pub chars: [Option<&'static str>; 5],
     pub label: &'static str,
@@ -165,7 +164,7 @@ pub fn shifted(entry: &str, mode: Mode) -> String {
     }
 }
 
-/// How an entry is drawn on the right-hand cross or hexagon.
+/// How an entry is drawn on the right-hand cross.
 pub fn shown(entry: Option<&str>) -> &str {
     match entry {
         None => "",
@@ -212,21 +211,6 @@ pub fn pad_key(fx: f64, fy: f64, current: Option<(usize, usize)>) -> (usize, usi
         }
     }
     ((fy * PAD_ROWS as f64) as usize, (fx * PAD_COLS as f64) as usize)
-}
-
-/// Right stick: six sectors clockwise from up; sector i types column i of the
-/// row, and sector 5 (upper left) is left empty.
-pub const HEX_SECTORS: usize = 6;
-pub const EMPTY_SECTOR: usize = 5;
-
-/// Stick position -> None (centre) or sector 0..5, clockwise from up.
-pub fn hex_sector(x: i32, y: i32) -> Option<usize> {
-    let (x, y) = (x as f64, y as f64);
-    if x.hypot(y) < 20000.0 {
-        return None;
-    }
-    let a = y.atan2(x).to_degrees(); // 0 = right, 90 = up
-    Some((((90.0 - a) / 60.0).round_ties_even() as i64).rem_euclid(HEX_SECTORS as i64) as usize)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -327,12 +311,6 @@ mod tests {
         assert_eq!(pad_key(0.1, 0.1, None), (0, 0));
         assert_eq!(pad_key(0.35, 0.1, Some((0, 0))), (0, 0));
         assert_eq!(pad_key(0.40, 0.1, Some((0, 0))), (0, 1));
-        assert_eq!(hex_sector(0, 0), None);
-        assert_eq!(hex_sector(0, 30000), Some(0));
-        assert_eq!(hex_sector(30000, 0), Some(2)); // 1.5 rounds to even
-        assert_eq!(hex_sector(-30000, 10000), Some(5));
-        assert_eq!(hex_sector(-30000, -10000), Some(4));
-        assert_eq!(hex_sector(-20000, 25000), Some(5));
         assert_eq!(direction(-30000.0, 0.0, 20000.0), Dir::W);
         assert_eq!(direction(0.0, 30000.0, 20000.0), Dir::N);
         assert_eq!(flick_direction((0.5, 0.5), (0.55, 0.5)), Dir::C);

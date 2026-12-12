@@ -17,8 +17,6 @@
 //!                       ゛ わ 、
 //!   right trackpad  flick, as on a phone: tap あ, slide ← い ↑ う → え ↓ お;
 //!                   the character is typed when the thumb lifts
-//!   right stick     or: hexagon, clockwise from up: あ い う え お (upper left
-//!                   is empty); the character is typed when the stick returns
 //!   L1 (hold)       symbols (tap = digit, as on a phone keypad)
 //!   L2 (hold)       alphabet (phone keypad letters, a/A key)
 //!   R1 (hold)       shift: katakana instead of hiragana, capital letters

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::controller::{self as sc, Haptic, Reader, Side};
-use crate::keys::{self, Dir, Key, Mode, Point, CASE, EMPTY_SECTOR, HEX_SECTORS, PAD_COLS, PAD_ROWS};
+use crate::keys::{self, Dir, Key, Mode, Point, CASE, PAD_COLS, PAD_ROWS};
 use crate::mozc::{self, Mozc};
 use crate::render::{Anchor, Canvas, Rgba};
 use crate::system::{self, Grabber, Settings, DEFAULT_POSITION, HEIGHT, LEFT_SPAN, NO_GAME, SETTINGS, WIDTH};
@@ -137,7 +137,6 @@ pub struct Keyboard {
     /// right trackpad: where the thumb came down, and where it is
     flick_start: Option<Point>,
     flick_now: Option<Point>,
-    sector: Option<usize>,
     prev_buttons: u32,
     conv: Option<mozc::State>,
     left_stick: Dir,
@@ -179,7 +178,7 @@ impl Keyboard {
             adjusting: false, pos: (0.5, 0.775), repeat: None, last_report: None,
             game: NO_GAME.to_string(), positions: system::load_positions(),
             l2_down: false, r2_down: false, key: (0, 0), touch: None,
-            flick_start: None, flick_now: None, sector: None, prev_buttons: 0,
+            flick_start: None, flick_now: None, prev_buttons: 0,
             conv: None, left_stick: Dir::C, device: None,
             dirty: true, overlay_at: None, drawn: None, last_redraw: Instant::now(),
         })
@@ -223,7 +222,6 @@ impl Keyboard {
             // A right-hand gesture in progress is dropped, not typed.
             self.flick_start = None;
             self.flick_now = None;
-            self.sector = None;
             self.dirty = true;
             return;
         }
@@ -250,7 +248,7 @@ impl Keyboard {
         // A right-hand gesture in progress keeps the last non-kana mode it
         // saw, and shift once R1 was held.
         let mut shift = st.pressed(sc::R1);
-        if self.flick_start.is_some() || self.sector.is_some() {
+        if self.flick_start.is_some() {
             if mode != Mode::Kana {
                 self.gesture_mode = mode;
             }
@@ -332,17 +330,6 @@ impl Keyboard {
             }
         }
 
-        let sector = keys::hex_sector(st.rx, st.ry);
-        if sector != self.sector {
-            if let (None, Some(prev)) = (sector, self.sector) {
-                if prev != EMPTY_SECTOR {
-                    // back to centre: type the character it was pushed to
-                    self.choose(prev);
-                }
-            }
-            self.sector = sector;
-            changed = true;
-        }
 
         if pressed & sc::B != 0 {
             self.backspace();
@@ -530,8 +517,9 @@ impl Keyboard {
         })).collect()
     }
 
-    fn choose(&mut self, sector: usize) {
-        let Some(entry) = self.row_chars()[sector] else { return };
+    /// Type the entry in column col of the row (0 あ, 1 い, 2 う, 3 え, 4 お).
+    fn choose(&mut self, col: usize) {
+        let Some(entry) = self.row_chars()[col] else { return };
         let entry = if self.gesture_shift { keys::shifted(entry, self.gesture_mode) } else { entry.to_string() };
         self.haptic(Side::Right, Haptic::Click);
         if keys::is_action(&entry) {
@@ -859,20 +847,15 @@ impl Keyboard {
             dot(c, gx + tx as f32 * kw, gy + ty as f32 * kw, u);
         }
 
-        // right: flick cross (a third of the trackpad per cell), or the
-        // hexagon while the right stick is used
+        // right: flick cross (a third of the trackpad per cell)
         let cell = side / 3.0;
         let (cx, cy) = (rx + side / 2.0, ly + side / 2.0);
         let chars = self.shown_chars();
         let chars: Vec<&str> = chars.iter().map(|c| keys::shown(c.as_deref())).collect();
-        if let Some(sector) = self.sector {
-            draw_hexagon(&mut self.canvas, &chars, sector, cx, cy, cell * 0.9);
-        } else {
-            let pending = self.flick_start.map(|s| keys::flick_direction(s, self.flick_now.unwrap_or(s)));
-            draw_flick(&mut self.canvas, &chars, pending, cx, cy, cell);
-            if let Some((fx, fy)) = self.flick_now {
-                dot(&mut self.canvas, rx + fx as f32 * side, ly + fy as f32 * side, u);
-            }
+        let pending = self.flick_start.map(|s| keys::flick_direction(s, self.flick_now.unwrap_or(s)));
+        draw_flick(&mut self.canvas, &chars, pending, cx, cy, cell);
+        if let Some((fx, fy)) = self.flick_now {
+            dot(&mut self.canvas, rx + fx as f32 * side, ly + fy as f32 * side, u);
         }
 
         // middle: text being converted and candidates, or the settings
@@ -988,30 +971,6 @@ fn draw_flick(c: &mut Canvas, chars: &[&str], pending: Option<Dir>, cx: f32, cy:
                if pending == Some(d) { BLUE } else { faint(0.10) });
         c.label(chars[col], x, y, 0.44 * cell, WHITE, Anchor::Centre);
     }
-}
-
-fn draw_hexagon(c: &mut Canvas, chars: &[&str], sector: usize, cx: f32, cy: f32, cell: f32) {
-    let radius = 1.1 * cell;
-    for i in 0..HEX_SECTORS {
-        let a = (90.0 - 60.0 * i as f32).to_radians();
-        let (x, y) = (cx + radius * a.cos(), cy - radius * a.sin());
-        let empty = i == EMPTY_SECTOR;
-        let fill = if i == sector && !empty { BLUE } else { faint(if empty { 0.04 } else { 0.10 }) };
-        hexagon(c, x, y, cell * 0.52, fill);
-        if !empty {
-            c.label(chars[i], x, y, 0.44 * cell, WHITE, Anchor::Centre);
-        }
-    }
-    hexagon(c, cx, cy, cell * 0.22, faint(0.18));
-}
-
-/// Pointy-top hexagon centred on (x, y).
-fn hexagon(c: &mut Canvas, x: f32, y: f32, r: f32, rgba: Rgba) {
-    let pts: Vec<(f32, f32)> = (0..6).map(|k| {
-        let a = (90.0 + 60.0 * k as f32).to_radians();
-        (x + r * a.cos(), y - r * a.sin())
-    }).collect();
-    c.polygon(&pts, rgba);
 }
 
 /// A trackpad: a faint square with an outline.
