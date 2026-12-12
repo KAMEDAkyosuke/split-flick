@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Japanese keyboard for Game Mode, typed with a Steam Controller.
+"""Japanese keyboard for Game Mode, typed with a Steam Controller or a Steam
+Deck's own controls.
 
 Opened and closed with L4+R4. While open it is drawn over the game as a
 gamescope external overlay (like mangoapp), and Steam's virtual gamepads are
@@ -66,7 +67,7 @@ RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.get
 
 DEBUG = bool(os.environ.get("SPLIT_FLICK_DEBUG"))
 TOGGLE = sc.L4 | sc.R4
-SEND = sc.VIEW          # the right-hand small button on this controller
+SEND = sc.VIEW          # the right-hand small button (☰ on a Steam Deck)
 EVIOCGRAB = 0x40044590
 
 # Left trackpad keypads, one per mode. Each key holds five entries for the
