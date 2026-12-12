@@ -308,11 +308,13 @@ private struct PadsLayer: View {
             .opacity(translucent ? 0.45 : 1)
             .allowsHitTesting(false)
             if game.phase == .title {
-                // What is typed on the title screen, between the pads.
-                let gap = layout.rightPad.minX - layout.leftPad.maxX
+                // What is typed on the title screen, above the pads and as
+                // wide as both together (the gap between them can be only
+                // about 10 mm, e.g. on iPhone Duo's outer display).
+                let span = layout.rightPad.maxX - layout.leftPad.minX
                 // Its bottom 16 pt above the pads' top.
                 TrialText(text: game.lastTyped)
-                    .frame(width: max(gap - 16, 0), height: TrialText.height)
+                    .frame(width: max(span, 0), height: TrialText.height)
                     .position(x: layout.size.width / 2, y: layout.top - 16 - TrialText.height / 2)
                     .allowsHitTesting(false)
             }
