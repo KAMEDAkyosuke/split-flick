@@ -148,6 +148,9 @@ fn main() {
         if let Ok(screen) = std::env::var("SPLIT_FLICK_SCREEN") {
             kb.open_screen(&screen);
         }
+        if let Ok(text) = std::env::var("SPLIT_FLICK_TYPE") {
+            kb.type_for_check(&text);
+        }
         if std::env::var_os("SPLIT_FLICK_SELF_TEST").is_some() {
             if let Err(e) = kb.self_test() {
                 eprintln!("self test: {e}");

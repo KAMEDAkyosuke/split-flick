@@ -743,6 +743,19 @@ impl Keyboard {
         Ok(())
     }
 
+    /// For checking the drawing (and the README's picture): type kana as the
+    /// right pad would, a space standing for Y (convert / next candidate).
+    pub fn type_for_check(&mut self, text: &str) {
+        for ch in text.chars() {
+            if ch == ' ' && self.composing() {
+                self.space();
+            } else {
+                self.type_text(ch.encode_utf8(&mut [0; 4]));
+            }
+        }
+        self.dirty = true;
+    }
+
     /// For checking the drawing: open on the settings or the size and
     /// position screen.
     pub fn open_screen(&mut self, screen: &str) {

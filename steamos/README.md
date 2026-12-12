@@ -81,19 +81,51 @@ SteamOS のゲームモードで、Steam Deck 本体のコントローラーか 
 
 ## しくみ
 
+### コントローラーの入力
+
+Steam が動いている間は、カーネルの hid-steam ドライバーがコントローラーのゲームパッド（evdev）を隠します。そこでキーボードは hidraw からコントローラーのレポートを直接読みます。hidraw は複数のプロセスが同時に読めるので、Steam の入力処理と並べて読めます。
+
+レポートの形式は Steam Deck と新しい Steam コントローラーで違います。SDL のドライバーを参考にし、実機で確かめました。Deck のボタンは、Steam コントローラーの同じ位置のボタンに置き換えて扱います。
+
+### 画面への表示
+
+mangoapp と同じく、`GAMESCOPE_EXTERNAL_OVERLAY` を付けたウィンドウを gamescope にゲームの上へ重ねてもらいます。
+
+- **出し入れ**：ウィンドウを unmap すると最後の画面が残り続けるので、ウィンドウは出したままにします。表示・非表示は、このプロパティを 1 と 0 で切り替えます。
+- **フォーカス**：`GAMESCOPE_NO_FOCUS` を付け、ゲームからフォーカスを奪わないようにします。
+
+### ゲームへ文字を渡す
+
 Proton ゲームには、日本語をキーを押したことにして送ると文字化けします。Wine はその文字を普通のキー入力の文字（`WM_CHAR`）としてゲームに渡し、ゲームによってはそれを Windows の文字コード（cp1252 や cp932）に変換して受け取るためです。
 
-そこで `split-flick %command%` は、ゲームモードでゲームを起動するときに次を行います。
+そこで、Wine が XIM に接続しているときの経路を使います。XIM が確定した文字は、Windows の IME の確定文字列としてゲームに渡り、ゲームは Unicode のまま受け取ります。考え方は [steamos-jp-ime](https://github.com/KAMEDAkyosuke/steamos-jp-ime) と同じです。違いは、split-flick のエンジンがキーを読まないことです。キーボードから Unix ソケットで文字を受け取り、そのまま確定させます。改行と BackSpace は `ForwardKeyEvent` でキーを押したことにして送ります。
+
+```
+ キーボード ──(Unix ソケット)──▶ split-flick-commit-engine
+                                   │ CommitText
+                                   ▼
+ ゲーム ◀── Wine ◀──(XIM)── ibus-x11 ◀── ibus-daemon（ゲーム専用）
+   IME の確定文字列として Unicode のまま受け取る
+```
+
+エンジン（`split-flick-commit-engine`）は Rust で書いています。libibus を使わず、zbus で ibus-daemon と D-Bus で直接話します。ファクトリ（`CreateEngine`）と、エンジンのメソッドとプロパティを実装し、IBusComponent や IBusText は GVariant の形で組み立てます。
+
+ibus-daemon は、steamos-jp-ime と同じくゲーム専用のものを Steam の ibus とは分けて動かします。`split-flick %command%` は、ゲームモードでゲームを起動するときに次を行います。
 
 1. ゲーム専用の ibus-daemon を起動する（Steam 自身の ibus とはソケット・D-Bus・dconf 設定を分ける）
-2. 文字をゲームに渡すエンジン（`split-flick-commit-engine`）を起動して選ぶ
+2. エンジンを起動して選ぶ
 3. ibus-x11 を XIM サーバー `split-flick` として起動し、登録を待つ（Wine は起動時にしか XIM に接続しないため）
 4. `XMODIFIERS=@im=split-flick` を設定してゲームを起動する
 5. ゲームが終了したら、同じ画面でほかに使っているゲームがなければ 1〜3 を停止する
 
-キーボード（`keyboard/`、Rust）は、hidraw からコントローラーを読み、X11 に直接描いて gamescope の外部オーバーレイとして表示します。エンジンも同じく Rust で、ibus-daemon とは D-Bus で直接話します。どちらも GTK や Python には頼らない静的リンクのプログラムです。打ち終えた文字は、Unix ソケットでエンジンに渡します。エンジンはそれを IME の確定文字列としてゲームに渡すので、ゲームは Unicode のまま受け取ります。ゲーム自身のキー入力には手を加えません。
+### かな漢字変換
 
-かな漢字変換は Mozc の `mozc_emacs_helper` で行います。インストール時に podman のコンテナでビルドし、キーボード専用の設定で動かします。
+Mozc の `mozc_emacs_helper` を使います。1 行に 1 コマンドを送り、未確定文字列・候補・確定結果を S 式で受け取ります。
+
+- **ひらがな**：Mozc の既定のローマ字表のキーとして送ります。
+- **カタカナ**：ローマ字表では打てないので、キー文字列として送ります。Mozc はそれをそのまま未確定文字列に入れるので、ひらがなと混ぜて変換できます。
+
+Mozc の変換サーバーの場所は `/usr/lib/mozc` に固定されています。SteamOS のシステムは読み取り専用なので、`bwrap` で、インストール時にビルドした変換サーバーをこのプロセスにだけその場所に見せます。
 
 ## ライセンス
 
