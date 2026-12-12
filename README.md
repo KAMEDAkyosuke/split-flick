@@ -56,3 +56,7 @@
 | [`steamos/`](steamos/) | SteamOS のキーボード本体（Rust）。インストール・使い方・しくみ |
 | [`ios/`](ios/) | split-flick を iPhone で練習するタイピングゲーム |
 | [`docs/layout.md`](docs/layout.md) | 両方が従う配列と判定の数値 |
+
+## ライセンス
+
+[MIT](LICENSE)

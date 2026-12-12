@@ -128,4 +128,4 @@ Mozc の変換サーバーの場所は `/usr/lib/mozc` に固定されていま�
 
 ## ライセンス
 
-[MIT](LICENSE)
+[MIT](../LICENSE)
