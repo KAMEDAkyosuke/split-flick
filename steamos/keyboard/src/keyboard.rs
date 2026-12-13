@@ -8,7 +8,7 @@ use crate::controller::{self as sc, Haptic, Reader, Side};
 use crate::keys::{self, Dir, Key, Mode, Point, CASE, PAD_COLS, PAD_ROWS};
 use crate::mozc::{self, Mozc};
 use crate::render::{Anchor, Canvas, Cmd, Rgba};
-use crate::system::{self, Grabber, Settings, DEFAULT_POSITION, HEIGHT, LEFT_SPAN, NO_GAME, SETTINGS, WIDTH};
+use crate::system::{self, Grabber, Settings, SteamInput, DEFAULT_POSITION, HEIGHT, LEFT_SPAN, NO_GAME, SETTINGS, WIDTH};
 use crate::x11::Window;
 use crate::render::Rect;
 
@@ -143,6 +143,8 @@ pub struct Keyboard {
     left_stick: Dir,
     /// hidraw node the last input came from; haptics go back there
     device: Option<RawFd>,
+    /// Steam Input, taken from games that read the controller through it
+    pub steam_input: SteamInput,
 
     /// the window needs drawing
     pub dirty: bool,
@@ -183,7 +185,7 @@ impl Keyboard {
             game: NO_GAME.to_string(), positions: system::load_positions(),
             l2_down: false, r2_down: false, key: (0, 0), touch: None,
             flick_start: None, flick_now: None, prev_buttons: 0,
-            conv: None, left_stick: Dir::C, device: None,
+            conv: None, left_stick: Dir::C, device: None, steam_input: SteamInput::default(),
             dirty: true, moving: false, overlay_at: None, shown: None, last_redraw: Instant::now(),
         })
     }
@@ -217,6 +219,11 @@ impl Keyboard {
             return;
         }
         if !self.visible {
+            return;
+        }
+        // Steam's menus need the controller: let it go with the keyboard.
+        if pressed & (sc::STEAM | sc::QAM) != 0 {
+            self.hide();
             return;
         }
 
@@ -699,6 +706,10 @@ impl Keyboard {
         self.visible = true;
         self.message.clear();
         self.grabber.grab();
+        if system::reads_steam_input(&self.game) {
+            eprintln!("game {}: reads the controller through Steam Input; using the layout that binds nothing", self.game);
+            self.steam_input.block(&self.game);
+        }
         self.dirty = true;
         self.overlay_at = Some(Instant::now() + SHOW_DELAY);
     }
@@ -709,6 +720,7 @@ impl Keyboard {
         self.settings_open = false;
         self.overlay_at = None;
         self.grabber.release();
+        self.steam_input.release();
         self.win.set_overlay(false);
         self.dirty = true;
     }

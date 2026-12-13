@@ -3,8 +3,21 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/KAMEDAkyosuke/split-flick/main/steamos/install.sh | bash
 #   or, from a checkout:  ./install.sh
+#
+# With --block-steam-input (experimental) it also registers a hidden Steam
+# shortcut whose controller layout binds nothing, for games that read the
+# controller through Steam Input (see the README); this restarts Steam.
+#   curl -fsSL .../install.sh | bash -s -- --block-steam-input
 
 set -euo pipefail
+
+block_steam_input=false
+for arg in "$@"; do
+    case "$arg" in
+        --block-steam-input) block_steam_input=true ;;
+        *) echo "usage: install.sh [--block-steam-input]" >&2; exit 2 ;;
+    esac
+done
 
 REPO_RAW="https://raw.githubusercontent.com/KAMEDAkyosuke/split-flick/main/steamos"
 PREFIX="${HOME}/.local"
@@ -13,6 +26,7 @@ FILES=(
     "bin/split-flick"
     "lib/build-keyboard.sh"
     "lib/build-mozc.sh"
+    "lib/steam-input-block.py"
     "lib/mozc/mozc-helper-wrapper"
 )
 # The keyboard's sources, built here into lib/split-flick/split-flick-keyboard.
@@ -99,6 +113,11 @@ else
     else
         echo "Mozc could not be built; the keyboard will not convert to kanji." >&2
     fi
+fi
+
+if $block_steam_input; then
+    echo
+    python3 "$LIB/steam-input-block.py" add
 fi
 
 echo

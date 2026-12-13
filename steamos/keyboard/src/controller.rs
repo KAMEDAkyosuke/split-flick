@@ -34,6 +34,8 @@ pub const A: u32 = 0x0000_0001;
 pub const B: u32 = 0x0000_0002;
 pub const X: u32 = 0x0000_0004;
 pub const Y: u32 = 0x0000_0008;
+/// the "..." button (quick access) of a Deck or a Steam Controller
+pub const QAM: u32 = 0x0000_0010;
 pub const VIEW: u32 = 0x0000_0040;
 pub const R4: u32 = 0x0000_0080;
 pub const R5: u32 = 0x0000_0100;
@@ -43,6 +45,7 @@ pub const DPAD_RIGHT: u32 = 0x0000_0800;
 pub const DPAD_LEFT: u32 = 0x0000_1000;
 pub const DPAD_UP: u32 = 0x0000_2000;
 pub const MENU: u32 = 0x0000_4000;
+pub const STEAM: u32 = 0x0001_0000;
 pub const L4: u32 = 0x0002_0000;
 pub const L5: u32 = 0x0004_0000;
 pub const L1: u32 = 0x0008_0000;
@@ -56,7 +59,7 @@ pub const L2_CLICK: u32 = 0x0800_0000;
 /// Steam Deck button bits (low, high 32 bits) -> Steam Controller bit. Only
 /// buttons checked on a Deck are listed; Y of sticks and pads grows upwards,
 /// as on the Steam Controller.
-const DECK_LOW: [(u32, u32); 18] = [
+const DECK_LOW: [(u32, u32); 19] = [
     (0x0000_0080, A),
     (0x0000_0020, B),
     (0x0000_0040, X),
@@ -71,16 +74,18 @@ const DECK_LOW: [(u32, u32); 18] = [
     (0x0000_0400, DPAD_LEFT),
     (0x0000_1000, MENU), // left small button (two squares)
     (0x0000_4000, VIEW), // right small button (three lines), where VIEW is
+    (0x0000_2000, STEAM),
     (0x0000_8000, L5),
     (0x0001_0000, R5),
     (0x0008_0000, LEFT_PAD_TOUCH),
     (0x0010_0000, RIGHT_PAD_TOUCH),
 ];
-const DECK_HIGH: [(u32, u32); 4] = [
+const DECK_HIGH: [(u32, u32); 5] = [
     (0x0000_0200, L4),
     (0x0000_0400, R4),
     (0x0000_4000, LEFT_STICK_TOUCH),
     (0x0000_8000, RIGHT_STICK_TOUCH),
+    (0x0004_0000, QAM),
 ];
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -320,6 +325,11 @@ mod tests {
         let st = parse(&r).unwrap();
         assert_eq!(st.buttons, A | VIEW | LEFT_PAD_TOUCH | L4);
         assert_eq!((st.lpad_x, st.lt, st.ly), (-1000, 32767, -5));
+
+        // the Steam button and "..." (quick access)
+        r[8..12].copy_from_slice(&0x2000u32.to_le_bytes());
+        r[12..16].copy_from_slice(&0x0004_0000u32.to_le_bytes());
+        assert_eq!(parse(&r).unwrap().buttons, STEAM | QAM);
     }
 
     #[test]

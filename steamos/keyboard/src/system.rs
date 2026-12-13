@@ -1,5 +1,6 @@
 //! The keyboard's ties to the rest of the system: grabbing Steam's virtual
-//! gamepads, handing text to the game's engine, and the settings file.
+//! gamepads, taking the controller from games that read it through Steam
+//! Input, handing text to the game's engine, and the settings file.
 
 use std::ffi::CString;
 use std::fs;
@@ -8,7 +9,8 @@ use std::net::Shutdown;
 use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub const NAME: &str = "split-flick";
 
@@ -81,6 +83,103 @@ impl Grabber {
             unsafe {
                 libc::ioctl(fd, EVIOCGRAB as _, 0 as libc::c_int);
                 libc::close(fd);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------- Steam Input (experimental)
+
+/// The hidden Steam shortcut whose controller layout binds nothing,
+/// registered by install.sh --block-steam-input, which also leaves this file.
+const NOTHING_LAYOUT: &str = "split-flick";
+const NOTHING_LAYOUT_MARK: &str = "steam-input-layout";
+
+/// Whether the game reads the controller through the Steam Input API (Slay
+/// the Spire 2), and so never sees the virtual gamepads the Grabber takes:
+/// none of its processes (those started with SteamAppId=game) has an input
+/// device open. Only asked when the layout that binds nothing is there.
+pub fn reads_steam_input(game: &str) -> bool {
+    if !config_dir().join(NOTHING_LAYOUT_MARK).exists() || !game.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let want = format!("SteamAppId={game}");
+    let Ok(procs) = fs::read_dir("/proc") else { return false };
+    let mut found = false;
+    for p in procs.flatten() {
+        let pid = p.file_name();
+        if !pid.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(env) = fs::read(p.path().join("environ")) else { continue };
+        if !env.split(|&b| b == 0).any(|v| v == want.as_bytes()) {
+            continue;
+        }
+        found = true;
+        let Ok(fds) = fs::read_dir(p.path().join("fd")) else { continue };
+        for fd in fds.flatten() {
+            let Ok(target) = fs::read_link(fd.path()) else { continue };
+            let t = target.to_string_lossy();
+            if t.starts_with("/dev/input/") || t.starts_with("/dev/hidraw") {
+                return false;
+            }
+        }
+    }
+    found
+}
+
+#[derive(Default)]
+pub struct SteamInput {
+    /// the game whose layout is to come back
+    blocked: Option<String>,
+}
+
+impl SteamInput {
+    pub fn block(&mut self, game: &str) {
+        if self.blocked.is_none() && steam_url(&format!("steam://forceinputappid/{NOTHING_LAYOUT}")) {
+            self.blocked = Some(game.to_string());
+        }
+    }
+
+    pub fn release(&mut self) {
+        if let Some(game) = self.blocked.take() {
+            // 0 alone leaves the forced layout on until the focus changes;
+            // naming the game first switches back at once.
+            steam_url(&format!("steam://forceinputappid/{game}"));
+            steam_url("steam://forceinputappid/0");
+        }
+    }
+}
+
+/// Hand a steam:// URL to the running Steam (about 25 ms). Not when Steam is
+/// not running: the steam command would start it.
+fn steam_url(url: &str) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let running = fs::read_to_string(home.join(".steam/steam.pid")).ok()
+        .and_then(|pid| pid.trim().parse::<u32>().ok())
+        .is_some_and(|pid| fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "steam"));
+    if !running {
+        eprintln!("Steam is not running; not sent: {url}");
+        return false;
+    }
+    let mut child = match Command::new("steam").arg(url)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("steam {url}: {e}");
+            return false;
+        }
+    };
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                eprintln!("steam {url}: no answer");
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
             }
         }
     }

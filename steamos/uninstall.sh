@@ -10,6 +10,11 @@ if [[ -x "$PREFIX/bin/split-flick" ]]; then
     "$PREFIX/bin/split-flick" stop >/dev/null 2>&1
 fi
 
+# the hidden Steam shortcut of --block-steam-input, if it was registered
+if [[ -f "$PREFIX/lib/split-flick/steam-input-block.py" ]]; then
+    python3 "$PREFIX/lib/split-flick/steam-input-block.py" remove
+fi
+
 rm -f "$PREFIX/bin/split-flick"
 rm -rf "$PREFIX/lib/split-flick"
 rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/split-flick"

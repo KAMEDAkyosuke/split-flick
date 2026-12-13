@@ -3,7 +3,9 @@
 //!
 //! Opened and closed with L4+R4. While open it is drawn over the game as a
 //! gamescope external overlay (like mangoapp), and Steam's virtual gamepads
-//! are grabbed so the game does not see the controller. Text goes straight
+//! are grabbed so the game does not see the controller (for games that read
+//! it through Steam Input, see system::reads_steam_input). The Steam and
+//! "..." buttons close it, so that Steam's menus have the controller. Text goes straight
 //! into the game through the split-flick engine of the running game (over
 //! XIM) as soon as it is finished; kana being converted stay on the keyboard,
 //! together with Mozc's candidates, until the conversion is committed.
@@ -166,6 +168,7 @@ fn main() {
     }
     let r = run(&mut kb, sigfd);
     kb.grabber.release();
+    kb.steam_input.release();
     if let Err(e) = r {
         eprintln!("split-flick-keyboard: {e}");
         std::process::exit(1);
