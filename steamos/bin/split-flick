@@ -293,6 +293,14 @@ run_wrapped() {
     # The keyboard keeps its position per game; tell it which game runs.
     local game="${SteamAppId:-${SteamGameId:-}}" game_file="${RUNTIME_DIR}/game-${n}"
     [[ "$game" =~ ^[0-9]+$ ]] && printf '%s\n' "$game" >"$game_file"
+    # XIM hands committed text to the game in the game's LC_CTYPE, and with C
+    # nothing arrives at all, not even ASCII. Steam starts some native games
+    # (Slay the Spire 2) with LC_ALL=C; C.UTF-8 is the same but for the
+    # character set.
+    if [[ "${LC_ALL:-}" == C || "${LC_ALL:-}" == POSIX ]]; then
+        log "LC_ALL=${LC_ALL}: running the game with LC_ALL=C.UTF-8 so that text can reach it"
+        export LC_ALL=C.UTF-8
+    fi
     XMODIFIERS="@im=${XIM_NAME}" "$@" {users}>&-
     local rc=$?
     [[ -n "$game" && "$(cat "$game_file" 2>/dev/null)" == "$game" ]] && rm -f "$game_file"
