@@ -28,6 +28,7 @@ FILES=(
     "lib/build-mozc.sh"
     "lib/steam-input-block.py"
     "lib/mozc/mozc-helper-wrapper"
+    "lib/mozc/split-flick.patch"
 )
 # The keyboard's sources, built here into lib/split-flick/split-flick-keyboard.
 KEYBOARD_FILES=(
@@ -101,7 +102,7 @@ echo "Installed: $TARGET ($("$TARGET" version))"
 # The keyboard converts kana to kanji with Mozc, built here. Without it the
 # keyboard still types kana, letters and symbols.
 MOZC_DIR="$LIB/mozc"
-want="$(sed -n 's/^readonly MOZC_COMMIT="\(.*\)"$/\1/p' "$LIB/build-mozc.sh")"
+want="$(sed -n 's/^readonly MOZC_COMMIT="\(.*\)"$/\1/p' "$LIB/build-mozc.sh") $(sha256sum "$LIB/mozc/split-flick.patch" | cut -c1-16)"
 if [[ -x "$MOZC_DIR/mozc_server" && -x "$MOZC_DIR/mozc_emacs_helper" \
       && "$(cat "$MOZC_DIR/VERSION" 2>/dev/null)" == "$want" ]]; then
     echo "Mozc is up to date."

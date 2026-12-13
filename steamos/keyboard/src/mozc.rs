@@ -206,9 +206,12 @@ pub struct State {
     /// (text, highlighted)
     pub segments: Vec<(String, bool)>,
     pub cursor: usize,
-    /// Shown only while converting; while kana are being typed Mozc offers
-    /// suggestions, which the keyboard does not use.
+    /// While converting, the conversions of the focused segment; while kana
+    /// are being typed, Mozc's suggestions (no focus), and after ↓ the
+    /// predictions, as a phone keyboard shows them.
     pub candidates: Vec<String>,
+    /// Mozc's IDs of the candidates, for submit()
+    pub ids: Vec<i32>,
     pub focused: Option<usize>,
 }
 
@@ -229,11 +232,12 @@ impl State {
             ));
         }
         let words = Alist::of(out.get("all-candidate-words"));
-        if words.get("category").and_then(Sexp::str) == Some("conversion") {
+        if matches!(words.get("category").and_then(Sexp::str), Some("conversion" | "suggestion" | "prediction")) {
             st.focused = words.get("focused-index").and_then(Sexp::int).map(|i| i as usize);
             for c in words.group("candidates") {
                 let c = Alist::of(Some(c));
                 st.candidates.push(c.get("value").and_then(Sexp::str).unwrap_or("").to_string());
+                st.ids.push(c.get("id").and_then(Sexp::int).unwrap_or(0) as i32);
             }
         }
         st
@@ -340,6 +344,15 @@ impl Mozc {
         Ok(State::from_output(Alist::of(Some(&reply)).get("output")))
     }
 
+    /// Commit the candidate with Mozc's ID id, such as one of the next words
+    /// Mozc suggests right after a commit, which no key reaches (our patch of
+    /// mozc_emacs_helper, lib/mozc/split-flick.patch).
+    pub fn submit(&mut self, id: i32) -> Result<State> {
+        let (session, id) = (self.session.to_string(), id.to_string());
+        let reply = self.call(&["SubmitCandidate", &session, &id])?;
+        Ok(State::from_output(Alist::of(Some(&reply)).get("output")))
+    }
+
     /// Type one kana; returns the State after its last key, or None if Mozc's
     /// romaji table has no way to type it.
     pub fn type_kana(&mut self, ch: &str) -> Result<Option<State>> {
@@ -399,6 +412,15 @@ mod tests {
         assert_eq!(st.candidates, ["ゲームを", "げーむを"]);
         assert_eq!(st.focused, Some(0));
         assert_eq!(st.result, None);
+
+        // While typing: suggestions, none focused.
+        let line = r#"((emacs-event-id . 8)(emacs-session-id . 1)(output . ((id . "1")(mode . hiragana)(consumed . t)(preedit . ((cursor . 5)(segment ((annotation . underline)(value . "いっしょに")(value-length . 5)))))(candidate-window . ((size . 2)))(all-candidate-words . ((candidates ((id . 0)(index . 0)(value . "一緒に"))((id . 1)(index . 1)(value . "いっしょにとれーにんぐ")))(category . suggestion))))))"#;
+        let reply = parse_sexp(line).unwrap();
+        let st = State::from_output(Alist::of(Some(&reply)).get("output"));
+        assert_eq!(st.candidates, ["一緒に", "いっしょにとれーにんぐ"]);
+        assert_eq!(st.ids, [0, 1]);
+        assert_eq!(st.focused, None);
+        assert!(!st.converting());
 
         let line = r#"((emacs-event-id . 16)(emacs-session-id . 1)(output . ((id . "1")(mode . hiragana)(consumed . t)(result . ((type . string)(value . "ゲームを始める")(key . "げーむをはじめる"))))))"#;
         let st = State::from_output(Alist::of(Some(&parse_sexp(line).unwrap())).get("output"));

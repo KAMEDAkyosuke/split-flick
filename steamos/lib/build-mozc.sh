@@ -7,6 +7,10 @@
 #
 # The source, the Bazel cache and the container image (about 2 GB in total)
 # are removed afterwards.
+#
+# mozc/split-flick.patch, next to this script, is applied first: it makes
+# Mozc suggest the next words right after a commit (as on phones) and lets
+# the helper commit such a suggestion (SubmitCandidate).
 
 set -euo pipefail
 
@@ -14,6 +18,8 @@ readonly MOZC_COMMIT="022575cac15d137e593cda8899f9aeeaecde8c90"
 readonly IMAGE="docker.io/library/archlinux:latest"
 
 dest="${1:?usage: build-mozc.sh DEST_DIR}"
+patch="$(dirname "$(readlink -f "$0")")/mozc/split-flick.patch"
+[[ -f "$patch" ]] || { echo "missing: $patch" >&2; exit 1; }
 work="${XDG_CACHE_HOME:-$HOME/.cache}/split-flick/mozc-build"
 
 command -v podman >/dev/null || { echo "podman is not available" >&2; exit 1; }
@@ -33,6 +39,7 @@ mkdir -p "$work/src" "$work/bazel-cache" "$work/out"
 git -C "$work/src" init -q
 git -C "$work/src" fetch -q --depth 1 https://github.com/google/mozc.git "$MOZC_COMMIT"
 git -C "$work/src" checkout -q FETCH_HEAD
+git -C "$work/src" apply "$patch"
 
 log="$(dirname "$work")/mozc-build.log"
 if ! podman run --rm \
@@ -66,4 +73,5 @@ done
 mkdir -p "$dest"
 install -m755 "$work/out/mozc_server" "$work/out/mozc_emacs_helper" "$dest/"
 install -m644 "$work/out/LICENSE" "$dest/LICENSE"
-echo "$MOZC_COMMIT" >"$dest/VERSION"
+# install.sh rebuilds Mozc when this changes.
+echo "$MOZC_COMMIT $(sha256sum "$patch" | cut -c1-16)" >"$dest/VERSION"

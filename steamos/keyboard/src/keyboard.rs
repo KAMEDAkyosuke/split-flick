@@ -140,6 +140,10 @@ pub struct Keyboard {
     flick_now: Option<Point>,
     prev_buttons: u32,
     conv: Option<mozc::State>,
+    /// The next words Mozc suggests right after a commit, and the one chosen
+    /// with the left stick (R2 commits it).
+    next: Option<mozc::State>,
+    next_focus: Option<usize>,
     left_stick: Dir,
     /// hidraw node the last input came from; haptics go back there
     device: Option<RawFd>,
@@ -185,7 +189,7 @@ impl Keyboard {
             game: NO_GAME.to_string(), positions: system::load_positions(),
             l2_down: false, r2_down: false, key: (0, 0), touch: None,
             flick_start: None, flick_now: None, prev_buttons: 0,
-            conv: None, left_stick: Dir::C, device: None, steam_input: SteamInput::default(),
+            conv: None, next: None, next_focus: None, left_stick: Dir::C, device: None, steam_input: SteamInput::default(),
             dirty: true, moving: false, overlay_at: None, shown: None, last_redraw: Instant::now(),
         })
     }
@@ -328,6 +332,17 @@ impl Keyboard {
                     Dir::S => self.mozc_send(&["down"]),
                     Dir::C => {}
                 }
+            } else if let Some(next) = &self.next {
+                // ↓ ↑ choose among the next words (↑ from the first: none).
+                let n = next.candidates.len();
+                self.next_focus = match (stick, self.next_focus) {
+                    (Dir::S | Dir::E, None) => Some(0),
+                    (Dir::S | Dir::E, Some(i)) => Some((i + 1).min(n - 1)),
+                    (Dir::N | Dir::W, Some(0)) => None,
+                    (Dir::N | Dir::W, Some(i)) => Some(i - 1),
+                    (_, f) => f,
+                };
+                changed = true;
             }
         }
 
@@ -574,6 +589,8 @@ impl Keyboard {
 
     fn apply(&mut self, state: mozc::State) {
         let result = state.result.clone();
+        self.next_focus = None;
+        self.next = (!state.composing() && !state.candidates.is_empty()).then(|| state.clone());
         self.conv = state.composing().then_some(state);
         if let Some(r) = result {
             self.commit(&r);
@@ -634,15 +651,33 @@ impl Keyboard {
             }
         }
         self.commit_conversion();
+        self.forget_next();
         self.commit(ch);
     }
 
-    /// R2: commit the conversion, or press Enter in the game.
+    /// R2: commit the conversion or the next word chosen, or press Enter in
+    /// the game.
     fn enter(&mut self) {
         if self.composing() {
             self.mozc_send(&["enter"]);
+        } else if let (Some(next), Some(i)) = (&self.next, self.next_focus) {
+            let id = next.ids[i];
+            let Some(m) = self.mozc.as_mut() else { return };
+            match m.submit(id) {
+                Ok(st) => self.apply(st),
+                Err(e) => self.mozc_failed(&e),
+            }
         } else {
+            self.forget_next();
             self.commit(keys::ENTER);
+        }
+    }
+
+    /// The next words are offered only until something else is typed.
+    fn forget_next(&mut self) {
+        if self.next.take().is_some() {
+            self.next_focus = None;
+            self.dirty = true;
         }
     }
 
@@ -650,6 +685,7 @@ impl Keyboard {
         if self.composing() {
             self.mozc_send(&["space"]); // convert / next candidate
         } else {
+            self.forget_next();
             self.type_text(" ");
         }
     }
@@ -658,6 +694,7 @@ impl Keyboard {
         if self.composing() {
             self.mozc_send(&["backspace"]); // or cancel the conversion
         } else {
+            self.forget_next();
             self.commit(keys::BACKSPACE);
         }
     }
@@ -696,6 +733,7 @@ impl Keyboard {
             // Replace the character we last typed into the game.
             let new = change(&last);
             if new != last {
+                self.forget_next();
                 self.commit(&format!("{}{new}", keys::BACKSPACE));
             }
         }
@@ -721,6 +759,7 @@ impl Keyboard {
         self.overlay_at = None;
         self.grabber.release();
         self.steam_input.release();
+        self.forget_next();
         self.win.set_overlay(false);
         self.dirty = true;
     }
@@ -1024,8 +1063,13 @@ impl Keyboard {
             }
             c.label("▏", x, ty, 24.0 * u, WHITE, Anchor::West);
         }
-        if self.conv.as_ref().is_some_and(|c| !c.candidates.is_empty()) {
-            self.draw_candidates(mx0, py + pad + 72.0 * u, mw, u);
+        let shown = match (&self.conv, &self.next) {
+            (Some(conv), _) if !conv.candidates.is_empty() => Some((conv.candidates.clone(), conv.focused)),
+            (None, Some(next)) => Some((next.candidates.clone(), self.next_focus)),
+            _ => None,
+        };
+        if let Some((cands, focus)) = shown {
+            self.draw_candidates(&cands, focus, mx0, py + pad + 72.0 * u, mw, u);
         } else if !self.message.is_empty() {
             let msg = self.message.clone();
             self.canvas.label(&msg, mx0 + mw / 2.0, py + pad + 72.0 * u, 14.0 * u,
@@ -1080,9 +1124,8 @@ impl Keyboard {
     }
 
     /// One row of candidates around the focused one.
-    fn draw_candidates(&mut self, mut x: f32, y: f32, mut width: f32, u: f32) {
-        let Some(conv) = &self.conv else { return };
-        let (cands, focus) = (&conv.candidates, conv.focused);
+    fn draw_candidates(&mut self, cands: &[String], focus: Option<usize>, mut x: f32, y: f32,
+                       mut width: f32, u: f32) {
         let start = focus.map_or(0, |f| f.saturating_sub(3).min(cands.len().saturating_sub(9)));
         let c = &mut self.canvas;
         for (i, text) in cands.iter().enumerate().skip(start).take(9) {

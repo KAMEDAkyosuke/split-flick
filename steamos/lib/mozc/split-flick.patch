@@ -1,0 +1,67 @@
+--- a/src/client/client_impl.cc
++++ b/src/client/client_impl.cc
+@@ -126,6 +126,8 @@
+   if (!request_) {
+     request_ = std::make_unique<commands::Request>();
+   }
++  // split-flick: suggest the next words right after a commit, as on phones.
++  request_->set_zero_query_suggestion(true);
+   request_->clear_additional_renderable_character_groups();
+   for (const commands::Request::AdditionalRenderableCharacterGroup group :
+        CharacterRenderability::GetSupportedGroups()) {
+--- a/src/unix/emacs/mozc_emacs_helper.cc
++++ b/src/unix/emacs/mozc_emacs_helper.cc
+@@ -105,6 +105,16 @@
+         }
+         break;
+       }
++      case commands::Input::SEND_COMMAND: {  // split-flick: SubmitCandidate
++        std::shared_ptr<client::ClientInterface> client =
++            client_pool.GetClient(session_id);
++        CHECK(client.get());
++        if (!client->SendCommand(command.input().command(),
++                                 command.mutable_output())) {
++          ErrorExit(kErrSessionError, "Session failed");
++        }
++        break;
++      }
+       default:
+         ErrorExit(kErrVoidFunction, "Unknown function");
+     }
+--- a/src/unix/emacs/mozc_emacs_helper_lib.cc
++++ b/src/unix/emacs/mozc_emacs_helper_lib.cc
+@@ -100,6 +100,8 @@
+     input->set_type(commands::Input::CREATE_SESSION);
+   } else if (func == "DeleteSession") {
+     input->set_type(commands::Input::DELETE_SESSION);
++  } else if (func == "SubmitCandidate") {  // split-flick
++    input->set_type(commands::Input::SEND_COMMAND);
+   } else {
+     // Mozc has SendTestKey and SendCommand commands in addition to the above.
+     // But this code doesn't support them because of no need so far.
+@@ -123,6 +125,25 @@
+       if (!absl::SimpleAtoi(tokens[3], session_id)) {
+         ErrorExit(kErrWrongTypeArgument, "Session ID is not an integer");
+       }
++      break;
++    }
++    case commands::Input::SEND_COMMAND: {
++      // split-flick: commit a candidate the keys cannot reach, such as the
++      // suggestions offered right after a commit.
++      // Suppose: (EVENT_ID SubmitCandidate SESSION_ID CANDIDATE_ID)
++      if (tokens.size() != 6) {
++        ErrorExit(kErrWrongNumberOfArguments, "Wrong number of arguments");
++      }
++      if (!absl::SimpleAtoi(tokens[3], session_id)) {
++        ErrorExit(kErrWrongTypeArgument, "Session ID is not an integer");
++      }
++      int32_t candidate_id = 0;
++      if (!absl::SimpleAtoi(tokens[4], &candidate_id)) {
++        ErrorExit(kErrWrongTypeArgument, "Candidate ID is not an integer");
++      }
++      input->mutable_command()->set_type(
++          commands::SessionCommand::SUBMIT_CANDIDATE);
++      input->mutable_command()->set_id(candidate_id);
+       break;
+     }
+     case commands::Input::SEND_KEY: {
