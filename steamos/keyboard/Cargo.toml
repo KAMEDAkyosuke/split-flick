@@ -10,7 +10,7 @@ ab_glyph = "0.2"
 libc = "0.2"
 memmap2 = "0.9"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
-x11rb = { version = "0.14", default-features = false }
+x11rb = { version = "0.14", default-features = false, features = ["shm"] }
 zbus = "5"
 
 [profile.release]

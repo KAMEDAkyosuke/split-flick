@@ -61,6 +61,32 @@ pub enum Anchor {
     West,
 }
 
+/// A part of the window, in pixels, within the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    pub fn new(x: u32, y: u32, w: u32, h: u32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    pub fn contains(&self, o: &Rect) -> bool {
+        self.x <= o.x && self.y <= o.y && o.x + o.w <= self.x + self.w && o.y + o.h <= self.y + self.h
+    }
+
+    /// The part of (x, y, w, h) on a sw x sh screen, None if nothing is.
+    pub fn clip(x: i64, y: i64, w: i64, h: i64, sw: u32, sh: u32) -> Option<Rect> {
+        let (x0, y0) = (x.max(0), y.max(0));
+        let (x1, y1) = ((x + w).min(sw as i64), (y + h).min(sh as i64));
+        (x0 < x1 && y0 < y1).then(|| Rect::new(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+    }
+}
+
 pub struct Canvas {
     pub pixmap: Pixmap,
     fonts: Fonts,
@@ -106,11 +132,13 @@ impl Canvas {
     }
 
     /// Make rows y0..y1 transparent.
-    pub fn clear_rows(&mut self, y0: u32, y1: u32) {
-        let (w, h) = (self.pixmap.width(), self.pixmap.height());
-        let (a, b) = ((y0.min(h) * w * 4) as usize, (y1.min(h) * w * 4) as usize);
-        if a < b {
-            self.pixmap.data_mut()[a..b].fill(0);
+    /// Make r transparent (r is within the pixmap).
+    pub fn clear_rect(&mut self, r: &Rect) {
+        let w = self.pixmap.width() as usize;
+        let data = self.pixmap.data_mut();
+        for y in r.y..r.y + r.h {
+            let a = (y as usize * w + r.x as usize) * 4;
+            data[a..a + r.w as usize * 4].fill(0);
         }
     }
 

@@ -149,6 +149,13 @@ fn main() {
         if let Ok(text) = std::env::var("SPLIT_FLICK_TYPE") {
             kb.type_for_check(&text);
         }
+        if let Some(n) = std::env::var("SPLIT_FLICK_BENCH").ok().and_then(|v| v.parse().ok()) {
+            if let Err(e) = kb.bench(n) {
+                eprintln!("bench: {e}");
+            }
+            kb.grabber.release();
+            return;
+        }
         if std::env::var_os("SPLIT_FLICK_SELF_TEST").is_some() {
             if let Err(e) = kb.self_test() {
                 eprintln!("self test: {e}");

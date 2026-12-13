@@ -10,6 +10,7 @@ use crate::mozc::{self, Mozc};
 use crate::render::{Anchor, Canvas, Rgba};
 use crate::system::{self, Grabber, Settings, DEFAULT_POSITION, HEIGHT, LEFT_SPAN, NO_GAME, SETTINGS, WIDTH};
 use crate::x11::Window;
+use crate::render::Rect;
 
 const TOGGLE: u32 = sc::L4 | sc::R4;
 /// The two small buttons, by place: as on an Xbox controller, the right one
@@ -145,10 +146,13 @@ pub struct Keyboard {
 
     /// the window needs drawing
     pub dirty: bool,
+    /// The left stick is moving the keyboard: only its outline is drawn
+    /// until the stick is let go.
+    moving: bool,
     /// when to show the overlay (after a frame was drawn)
     pub overlay_at: Option<Instant>,
-    /// rows drawn on last time
-    drawn: Option<(u32, u32)>,
+    /// the parts of the window drawn on last time
+    drawn: Vec<Rect>,
     pub last_redraw: Instant,
 }
 
@@ -180,7 +184,7 @@ impl Keyboard {
             l2_down: false, r2_down: false, key: (0, 0), touch: None,
             flick_start: None, flick_now: None, prev_buttons: 0,
             conv: None, left_stick: Dir::C, device: None,
-            dirty: true, overlay_at: None, drawn: None, last_redraw: Instant::now(),
+            dirty: true, moving: false, overlay_at: None, drawn: Vec::new(), last_redraw: Instant::now(),
         })
     }
 
@@ -452,6 +456,11 @@ impl Keyboard {
         self.last_report = Some(now);
         let (x, y) = (st.lx as f64 / 32767.0, st.ly as f64 / 32767.0);
         let m = x.hypot(y);
+        if (m > MOVE_DEAD) != self.moving {
+            // outline while moving, the whole keyboard once let go
+            self.moving = m > MOVE_DEAD;
+            self.dirty = true;
+        }
         if m > MOVE_DEAD && dt > 0.0 {
             let speed = (m.min(1.0) - MOVE_DEAD) / (1.0 - MOVE_DEAD) * MOVE_SPEED * dt / m;
             let (w, h) = (self.canvas.width() as f64, self.canvas.height() as f64);
@@ -476,6 +485,7 @@ impl Keyboard {
             return;
         }
         self.adjusting = false;
+        self.moving = false;
         self.repeat = None;
         system::save_settings(&self.settings);
         let place = ((self.pos.0 * 1000.0).round().clamp(0.0, 1000.0) as i32,
@@ -714,20 +724,32 @@ impl Keyboard {
             let t = if i < 120 { i as f64 / 119.0 } else { (239 - i) as f64 / 119.0 };
             (0.3 + 0.4 * t, 0.2 + 0.6 * t, 150 - (i as i32 % 25) * 5, 130 - (i as i32 % 13) * 5)
         }).collect();
-        for (x, y, w, h) in steps {
+        for (i, (x, y, w, h)) in steps.into_iter().enumerate() {
+            self.moving = (i / 40) % 2 == 0; // outline and whole keyboard in turn
             self.pos = (x, y);
             self.settings[WIDTH] = w.clamp(30, 150);
             self.settings[HEIGHT] = h.clamp(70, 130);
             self.keep_on_screen();
             self.redraw()?;
         }
+        // Every pixel the window holds outside what is drawn now must be
+        // clear; inside it, the same as the canvas.
         let data = self.win.read_back()?;
-        let (w, h) = (self.canvas.pixmap.width() as usize, self.canvas.pixmap.height() as usize);
-        let (top, bottom) = self.drawn.unwrap_or((0, 0));
-        let stale: Vec<usize> = (0..h).filter(|&y| (y as u32) < top || (y as u32) >= bottom)
-            .filter(|&y| (0..w).any(|x| data[(y * w + x) * 4 + 3] != 0)).collect();
-        println!("keyboard rows {top}..{bottom}; rows outside it with pixels: {} {:?}",
-                 stale.len(), &stale[..stale.len().min(20)]);
+        let (w, h) = (self.canvas.pixmap.width(), self.canvas.pixmap.height());
+        let canvas = self.canvas.pixmap.data();
+        let inside = |x: u32, y: u32| self.drawn.iter().any(|r| r.x <= x && x < r.x + r.w && r.y <= y && y < r.y + r.h);
+        let (mut stale, mut wrong) = (0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                if !inside(x, y) {
+                    stale += (data[i + 3] != 0) as u32;
+                } else if data[i + 3] != canvas[i + 3] {
+                    wrong += 1;
+                }
+            }
+        }
+        println!("drawn {:?}; pixels left outside: {stale}; differing inside: {wrong}", self.drawn);
         Ok(())
     }
 
@@ -742,6 +764,41 @@ impl Keyboard {
             }
         }
         self.dirty = true;
+    }
+
+    /// For measuring: move the keyboard across the screen for n frames as the
+    /// left stick would in the size and position mode, and report the time
+    /// and this process's CPU time.
+    pub fn bench(&mut self, n: usize) -> Result<(), Box<dyn std::error::Error>> {
+        self.open_screen("adjust");
+        self.redraw()?;
+        let cpu = || {
+            let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
+            let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
+            (t(r.ru_utime), t(r.ru_stime))
+        };
+        // SPLIT_FLICK_BENCH_OUTLINE=1: as while the stick moves it
+        let moving = std::env::var("SPLIT_FLICK_BENCH_OUTLINE").is_ok_and(|v| v == "1");
+        {
+            self.moving = moving;
+            let (u0, s0) = cpu();
+            let start = Instant::now();
+            for i in 0..n {
+                let t = (i as f64 / 60.0).sin() * 0.5 + 0.5; // up and down
+                self.pos = (0.3 + 0.4 * t, 0.2 + 0.6 * t);
+                self.keep_on_screen();
+                self.redraw()?;
+            }
+            let wall = start.elapsed().as_secs_f64();
+            let (u1, s1) = cpu();
+            println!("{n} frames, {} on {}x{}, {}: {:.2} ms/frame; keyboard CPU user {:.2} s sys {:.2} s",
+                     if moving { "outline" } else { "whole keyboard" },
+                     self.canvas.pixmap.width(), self.canvas.pixmap.height(),
+                     if self.win.uses_shm() { "MIT-SHM" } else { "PutImage" },
+                     wall * 1000.0 / n as f64, u1 - u0, s1 - s0);
+        }
+        Ok(())
     }
 
     /// For checking the drawing: open on the settings or the size and
@@ -764,7 +821,7 @@ impl Keyboard {
 
     /// The window was exposed: everything has to be sent again.
     pub fn exposed(&mut self) {
-        self.drawn = Some((0, self.canvas.pixmap.height()));
+        self.drawn = vec![Rect::new(0, 0, self.canvas.pixmap.width(), self.canvas.pixmap.height())];
         self.dirty = true;
     }
 
@@ -773,28 +830,52 @@ impl Keyboard {
     /// Draw and send the frame to the window: only the rows the keyboard is
     /// on now or was on last time.
     pub fn redraw(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let h = self.canvas.pixmap.height();
+        let (sw, sh) = (self.canvas.pixmap.width(), self.canvas.pixmap.height());
         let g = self.geometry();
-        // The rows drawn on, with a margin: outlines and anti-aliasing reach a
-        // little past the keyboard's edges. Rows not counted here would never
-        // be cleared again.
-        let margin = (4.0 * g.u).ceil() + 2.0;
-        let band = self.visible.then(|| {
-            ((g.py - margin).floor().max(0.0) as u32, ((g.py + g.ph + margin).ceil() as u32).min(h))
-        });
-        let rows = match (band, self.drawn) {
-            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
-            (a, b) => a.or(b),
-        };
         self.dirty = false;
         self.last_redraw = Instant::now();
-        let Some((from, to)) = rows else { return Ok(()) };
-        self.canvas.clear_rows(from, to);
+        // What is drawn now: the whole keyboard, or only its outline (four
+        // thin strips) while the stick moves it. Both reach a little past the
+        // keyboard's edges (outlines, anti-aliasing).
+        let m = (4.0 * g.u).ceil() + 2.0;
+        let (x, y) = ((g.px - m).floor() as i64, (g.py - m).floor() as i64);
+        let (w, h) = ((g.pw + 2.0 * m).ceil() as i64 + 1, (g.ph + 2.0 * m).ceil() as i64 + 1);
+        let mut now: Vec<Rect> = Vec::new();
         if self.visible {
-            self.draw(&g);
+            if self.moving {
+                // the rounded corners stay within this much of the edges
+                let e = ((13.0 * 0.3 + 3.0) * g.u + m).ceil() as i64;
+                now.extend([(x, y, w, e), (x, y + h - e, w, e), (x, y, e, h), (x + w - e, y, e, h)]
+                    .into_iter().filter_map(|(x, y, w, h)| Rect::clip(x, y, w, h, sw, sh)));
+            } else {
+                now.extend(Rect::clip(x, y, w, h, sw, sh));
+            }
         }
-        self.win.put(&self.canvas.pixmap, from, to)?;
-        self.drawn = band;
+        if now.is_empty() && self.drawn.is_empty() {
+            return Ok(());
+        }
+        for r in &self.drawn {
+            self.canvas.clear_rect(r);
+        }
+        if self.visible {
+            if self.moving {
+                let (u, px, py, pw, ph) = (g.u, g.px, g.py, g.pw, g.ph);
+                self.canvas.stroke_rect(px + u, py + u, pw - 2.0 * u, ph - 2.0 * u, 13.0 * u, 3.0 * u, BLUE);
+            } else {
+                self.draw(&g);
+            }
+        }
+        // What was there is erased, what is there now is sent; a part that
+        // lies within another (typing: the same place) is sent once.
+        let all: Vec<Rect> = self.drawn.iter().chain(&now).copied().collect();
+        for (i, r) in all.iter().enumerate() {
+            let covered = all.iter().enumerate().any(|(j, o)| j != i && o.contains(r) && (o != r || j < i));
+            if !covered {
+                self.win.put(&self.canvas.pixmap, r)?;
+            }
+        }
+        self.win.flush();
+        self.drawn = now;
         // For checking the drawing: the frame as "WIDTH HEIGHT\n" and RGBA.
         if let Some(path) = std::env::var_os("SPLIT_FLICK_DUMP") {
             let p = &self.canvas.pixmap;
