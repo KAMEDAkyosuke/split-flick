@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::controller::{self as sc, Haptic, Reader, Side};
 use crate::keys::{self, Dir, Key, Mode, Point, CASE, PAD_COLS, PAD_ROWS};
 use crate::mozc::{self, Mozc};
-use crate::render::{Anchor, Canvas, Rgba};
+use crate::render::{Anchor, Canvas, Cmd, Rgba};
 use crate::system::{self, Grabber, Settings, DEFAULT_POSITION, HEIGHT, LEFT_SPAN, NO_GAME, SETTINGS, WIDTH};
 use crate::x11::Window;
 use crate::render::Rect;
@@ -151,8 +151,8 @@ pub struct Keyboard {
     moving: bool,
     /// when to show the overlay (after a frame was drawn)
     pub overlay_at: Option<Instant>,
-    /// the parts of the window drawn on last time
-    drawn: Vec<Rect>,
+    /// the drawing calls of the frame on the screen (None: send everything)
+    shown: Option<Vec<Cmd>>,
     pub last_redraw: Instant,
 }
 
@@ -184,7 +184,7 @@ impl Keyboard {
             l2_down: false, r2_down: false, key: (0, 0), touch: None,
             flick_start: None, flick_now: None, prev_buttons: 0,
             conv: None, left_stick: Dir::C, device: None,
-            dirty: true, moving: false, overlay_at: None, drawn: Vec::new(), last_redraw: Instant::now(),
+            dirty: true, moving: false, overlay_at: None, shown: None, last_redraw: Instant::now(),
         })
     }
 
@@ -719,37 +719,63 @@ impl Keyboard {
     pub fn self_test(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.open_screen("adjust");
         self.redraw()?;
-        // down and right, then back up and left
+        // down and right, then back up and left, outline and whole keyboard
+        // in turn
         let steps: Vec<(f64, f64, i32, i32)> = (0..240).map(|i| {
             let t = if i < 120 { i as f64 / 119.0 } else { (239 - i) as f64 / 119.0 };
             (0.3 + 0.4 * t, 0.2 + 0.6 * t, 150 - (i as i32 % 25) * 5, 130 - (i as i32 % 13) * 5)
         }).collect();
         for (i, (x, y, w, h)) in steps.into_iter().enumerate() {
-            self.moving = (i / 40) % 2 == 0; // outline and whole keyboard in turn
+            self.moving = (i / 40) % 2 == 0;
             self.pos = (x, y);
             self.settings[WIDTH] = w.clamp(30, 150);
             self.settings[HEIGHT] = h.clamp(70, 130);
             self.keep_on_screen();
             self.redraw()?;
         }
-        // Every pixel the window holds outside what is drawn now must be
-        // clear; inside it, the same as the canvas.
+        // the thumbs on both pads, the settings closed and opened
+        self.moving = false;
+        for i in 0..120 {
+            let t = i as f64 / 119.0;
+            self.touch = (i % 30 != 29).then_some((t, 1.0 - t));
+            self.flick_start = (i % 10 < 7).then_some((0.5, 0.5));
+            self.flick_now = self.flick_start.map(|_| (t, (t * 7.0).fract()));
+            if i % 40 == 0 {
+                self.adjusting = false;
+                self.settings_open = !self.settings_open;
+            }
+            self.redraw()?;
+        }
+        // What the window holds must be what drawing the last frame afresh
+        // gives.
         let data = self.win.read_back()?;
         let (w, h) = (self.canvas.pixmap.width(), self.canvas.pixmap.height());
+        let full = Rect::new(0, 0, w, h);
+        let cmds = self.shown.clone().unwrap_or_default();
+        self.canvas.clear_rect(&full);
+        self.canvas.raster(&cmds, &full);
         let canvas = self.canvas.pixmap.data();
-        let inside = |x: u32, y: u32| self.drawn.iter().any(|r| r.x <= x && x < r.x + r.w && r.y <= y && y < r.y + r.h);
-        let (mut stale, mut wrong) = (0, 0);
-        for y in 0..h {
-            for x in 0..w {
-                let i = ((y * w + x) * 4) as usize;
-                if !inside(x, y) {
-                    stale += (data[i + 3] != 0) as u32;
-                } else if data[i + 3] != canvas[i + 3] {
-                    wrong += 1;
+        // Drawn in parts, anti-aliased edges cut by a part come out a shade
+        // different (tiny-skia); left-over or missing pixels differ by more.
+        let (mut wrong, mut shade, mut stale) = (0, 0, 0);
+        for (i, (d, c)) in data.chunks_exact(4).zip(canvas.chunks_exact(4)).enumerate() {
+            let expect = [c[2], c[1], c[0], c[3]];
+            let diff = d.iter().zip(expect).map(|(a, b)| a.abs_diff(b)).max().unwrap_or(0);
+            if (d[3] == 0) != (expect[3] == 0) {
+                stale += 1; // there where nothing should be, or the other way round
+            }
+            if diff > 24 {
+                if wrong < 12 {
+                    println!("  ({}, {}): window {d:?}, fresh {expect:?}", i as u32 % w, i as u32 / w);
                 }
+                wrong += 1;
+            } else if diff > 1 {
+                shade += 1;
             }
         }
-        println!("drawn {:?}; pixels left outside: {stale}; differing inside: {wrong}", self.drawn);
+        println!("{} calls on the screen; pixels left over or missing: {stale}; off by more than 24: {wrong}; \
+                  a shade off: {shade}", cmds.len());
+        self.shown = None; // the canvas was redrawn whole
         Ok(())
     }
 
@@ -778,26 +804,32 @@ impl Keyboard {
             let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
             (t(r.ru_utime), t(r.ru_stime))
         };
-        // SPLIT_FLICK_BENCH_OUTLINE=1: as while the stick moves it
-        let moving = std::env::var("SPLIT_FLICK_BENCH_OUTLINE").is_ok_and(|v| v == "1");
-        {
-            self.moving = moving;
-            let (u0, s0) = cpu();
-            let start = Instant::now();
-            for i in 0..n {
-                let t = (i as f64 / 60.0).sin() * 0.5 + 0.5; // up and down
-                self.pos = (0.3 + 0.4 * t, 0.2 + 0.6 * t);
-                self.keep_on_screen();
-                self.redraw()?;
-            }
-            let wall = start.elapsed().as_secs_f64();
-            let (u1, s1) = cpu();
-            println!("{n} frames, {} on {}x{}, {}: {:.2} ms/frame; keyboard CPU user {:.2} s sys {:.2} s",
-                     if moving { "outline" } else { "whole keyboard" },
-                     self.canvas.pixmap.width(), self.canvas.pixmap.height(),
-                     if self.win.uses_shm() { "MIT-SHM" } else { "PutImage" },
-                     wall * 1000.0 / n as f64, u1 - u0, s1 - s0);
+        // SPLIT_FLICK_BENCH_MODE: move (the whole keyboard moved), outline (as
+        // while the stick moves it) or touch (a thumb sliding on the left pad)
+        let mode = std::env::var("SPLIT_FLICK_BENCH_MODE").unwrap_or_else(|_| "touch".into());
+        self.moving = mode == "outline";
+        if mode == "touch" {
+            self.open_screen("keyboard");
+            self.redraw()?;
         }
+        let (u0, s0) = cpu();
+        let start = Instant::now();
+        for i in 0..n {
+            let t = (i as f64 / 60.0).sin() * 0.5 + 0.5;
+            if mode == "touch" {
+                self.touch = Some((t, 1.0 - t));
+            } else {
+                self.pos = (0.3 + 0.4 * t, 0.2 + 0.6 * t); // up and down
+                self.keep_on_screen();
+            }
+            self.redraw()?;
+        }
+        let wall = start.elapsed().as_secs_f64();
+        let (u1, s1) = cpu();
+        println!("{n} frames, {mode} on {}x{}, {}: {:.2} ms/frame; keyboard CPU user {:.2} s sys {:.2} s",
+                 self.canvas.pixmap.width(), self.canvas.pixmap.height(),
+                 if self.win.uses_shm() { "MIT-SHM" } else { "PutImage" },
+                 wall * 1000.0 / n as f64, u1 - u0, s1 - s0);
         Ok(())
     }
 
@@ -821,7 +853,7 @@ impl Keyboard {
 
     /// The window was exposed: everything has to be sent again.
     pub fn exposed(&mut self) {
-        self.drawn = vec![Rect::new(0, 0, self.canvas.pixmap.width(), self.canvas.pixmap.height())];
+        self.shown = None;
         self.dirty = true;
     }
 
@@ -834,29 +866,9 @@ impl Keyboard {
         let g = self.geometry();
         self.dirty = false;
         self.last_redraw = Instant::now();
-        // What is drawn now: the whole keyboard, or only its outline (four
-        // thin strips) while the stick moves it. Both reach a little past the
-        // keyboard's edges (outlines, anti-aliasing).
-        let m = (4.0 * g.u).ceil() + 2.0;
-        let (x, y) = ((g.px - m).floor() as i64, (g.py - m).floor() as i64);
-        let (w, h) = ((g.pw + 2.0 * m).ceil() as i64 + 1, (g.ph + 2.0 * m).ceil() as i64 + 1);
-        let mut now: Vec<Rect> = Vec::new();
-        if self.visible {
-            if self.moving {
-                // the rounded corners stay within this much of the edges
-                let e = ((13.0 * 0.3 + 3.0) * g.u + m).ceil() as i64;
-                now.extend([(x, y, w, e), (x, y + h - e, w, e), (x, y, e, h), (x + w - e, y, e, h)]
-                    .into_iter().filter_map(|(x, y, w, h)| Rect::clip(x, y, w, h, sw, sh)));
-            } else {
-                now.extend(Rect::clip(x, y, w, h, sw, sh));
-            }
-        }
-        if now.is_empty() && self.drawn.is_empty() {
-            return Ok(());
-        }
-        for r in &self.drawn {
-            self.canvas.clear_rect(r);
-        }
+        // Record this frame: the whole keyboard, or only its outline while
+        // the stick moves it.
+        self.canvas.cmds.clear();
         if self.visible {
             if self.moving {
                 let (u, px, py, pw, ph) = (g.u, g.px, g.py, g.pw, g.ph);
@@ -865,17 +877,51 @@ impl Keyboard {
                 self.draw(&g);
             }
         }
-        // What was there is erased, what is there now is sent; a part that
-        // lies within another (typing: the same place) is sent once.
-        let all: Vec<Rect> = self.drawn.iter().chain(&now).copied().collect();
-        for (i, r) in all.iter().enumerate() {
-            let covered = all.iter().enumerate().any(|(j, o)| j != i && o.contains(r) && (o != r || j < i));
-            if !covered {
-                self.win.put(&self.canvas.pixmap, r)?;
+        let cmds = std::mem::take(&mut self.canvas.cmds);
+        // Only what differs from the frame on the screen is drawn again:
+        // where a call went away or a new one comes.
+        let mut parts: Vec<Rect> = match &self.shown {
+            None => vec![Rect::new(0, 0, sw, sh)],
+            Some(old) => {
+                let mut matched = vec![false; old.len()];
+                let mut parts = Vec::new();
+                for c in &cmds {
+                    match old.iter().enumerate().position(|(i, o)| !matched[i] && o == c) {
+                        Some(i) => matched[i] = true,
+                        None => parts.extend(c.bounds(sw, sh)),
+                    }
+                }
+                for (o, _) in old.iter().zip(&matched).filter(|(_, m)| !**m) {
+                    parts.extend(o.bounds(sw, sh));
+                }
+                parts
+            }
+        };
+        // When much changed (the keyboard moved or grew), one part around it
+        // all is cheaper than many: each part draws every call touching it.
+        if parts.len() > 12 {
+            let x0 = parts.iter().map(|r| r.x).min().unwrap_or(0);
+            let y0 = parts.iter().map(|r| r.y).min().unwrap_or(0);
+            let x1 = parts.iter().map(|r| r.x + r.w).max().unwrap_or(0);
+            let y1 = parts.iter().map(|r| r.y + r.h).max().unwrap_or(0);
+            parts = vec![Rect::new(x0, y0, x1 - x0, y1 - y0)];
+        }
+        // A part within another is drawn once.
+        parts.sort_by_key(|r| std::cmp::Reverse(r.w as u64 * r.h as u64));
+        let mut kept: Vec<Rect> = Vec::new();
+        for r in parts {
+            if !kept.iter().any(|k| k.contains(&r)) {
+                kept.push(r);
             }
         }
+        for r in &kept {
+            self.canvas.raster(&cmds, r);
+        }
+        for r in &kept {
+            self.win.put(&self.canvas.pixmap, r)?;
+        }
         self.win.flush();
-        self.drawn = now;
+        self.shown = Some(cmds);
         // For checking the drawing: the frame as "WIDTH HEIGHT\n" and RGBA.
         if let Some(path) = std::env::var_os("SPLIT_FLICK_DUMP") {
             let p = &self.canvas.pixmap;
