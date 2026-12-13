@@ -1,8 +1,8 @@
-//! Drawing: shapes with tiny-skia and text with ab_glyph, on a premultiplied
-//! RGBA pixmap. Fonts are memory-mapped, so only the glyphs drawn are read.
+//! Drawing: shapes with tiny-skia and text with ab_glyph, in premultiplied
+//! RGBA. Fonts are memory-mapped, so only the glyphs drawn are read.
 
 use ab_glyph::{point, Font, FontRef, GlyphId, PxScale, ScaleFont};
-use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Stroke, Transform};
 
 pub type Rgba = [f32; 4];
 
@@ -129,10 +129,12 @@ impl Cmd {
     }
 }
 
-/// Drawing calls are recorded (cmds); raster() then puts the ones that
-/// touch a part of the screen into the pixmap.
+/// Drawing calls are recorded (cmds); raster() then draws the ones that
+/// touch a part of the screen. The screen's pixels are kept only by the X
+/// server: a full-screen copy here would take 33 MB at 4K.
 pub struct Canvas {
-    pub pixmap: Pixmap,
+    width: u32,
+    height: u32,
     fonts: Fonts,
     pub cmds: Vec<Cmd>,
     /// raster's scratch pixels, kept so they are not allocated every frame
@@ -146,46 +148,64 @@ fn paint(rgba: Rgba) -> Paint<'static> {
     p
 }
 
+/// Points on an arc of radius r around (cx, cy) from angle a0 to a1, close
+/// enough to it (within 0.05 px) to stand for it. Curves are given to
+/// tiny-skia as such lines: it cuts a curve that crosses the edge of what is
+/// drawn into a different set of lines, so that a frame drawn in parts would
+/// not match itself where a part cuts a rounded corner. Lines are cut exactly.
+fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
+    let step = if r > 0.05 { 2.0 * (1.0 - 0.05 / r).acos() } else { a1 - a0 };
+    let n = (((a1 - a0) / step).abs().ceil() as usize).max(1);
+    for i in 0..=n {
+        let a = a0 + (a1 - a0) * i as f32 / n as f32;
+        let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
+        if pb.is_empty() { pb.move_to(x, y) } else { pb.line_to(x, y) }
+    }
+}
+
 /// A rectangle with rounded corners of radius r.
 fn rounded(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    use std::f32::consts::{FRAC_PI_2, PI};
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
-    let k = 0.552_284_8 * r;
     let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    arc(&mut pb, x + r, y + r, r, PI, PI + FRAC_PI_2);
+    arc(&mut pb, x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+    arc(&mut pb, x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+    arc(&mut pb, x + r, y + h - r, r, FRAC_PI_2, PI);
+    pb.close();
+    pb.finish()
+}
+
+/// A circle, as lines (see arc).
+fn circle(x: f32, y: f32, r: f32) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    arc(&mut pb, x, y, r, 0.0, 2.0 * std::f32::consts::PI);
     pb.close();
     pb.finish()
 }
 
 impl Canvas {
     pub fn new(width: u32, height: u32) -> Result<Canvas, String> {
-        let pixmap = Pixmap::new(width, height).ok_or("cannot allocate the pixmap")?;
-        Ok(Canvas { pixmap, fonts: Fonts::load()?, cmds: Vec::new(), scratch: Vec::new() })
+        Ok(Canvas { width, height, fonts: Fonts::load()?, cmds: Vec::new(), scratch: Vec::new() })
     }
 
     pub fn width(&self) -> f32 {
-        self.pixmap.width() as f32
+        self.width as f32
     }
 
     pub fn height(&self) -> f32 {
-        self.pixmap.height() as f32
+        self.height as f32
     }
 
-    /// Make r transparent (r is within the pixmap).
-    pub fn clear_rect(&mut self, r: &Rect) {
-        let w = self.pixmap.width() as usize;
-        let data = self.pixmap.data_mut();
-        for y in r.y..r.y + r.h {
-            let a = (y as usize * w + r.x as usize) * 4;
-            data[a..a + r.w as usize * 4].fill(0);
-        }
+    /// The screen's size in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Give back the scratch pixels, after drawing something much larger than
+    /// a frame needs (the whole screen, for checking).
+    pub fn free_scratch(&mut self) {
+        self.scratch = Vec::new();
     }
 
     /// A filled rectangle with rounded corners.
@@ -219,17 +239,17 @@ impl Canvas {
         x + width
     }
 
-    /// Draw r of the frame cmds describe: the calls that touch r, in a
-    /// pixmap the size of r (so nothing outside it is touched), copied in.
-    pub fn raster(&mut self, cmds: &[Cmd], r: &Rect) {
-        let (sw, sh) = (self.pixmap.width(), self.pixmap.height());
+    /// Draw r of the frame cmds describe: the calls that touch r, in pixels
+    /// the size of r (premultiplied RGBA, r.w a row), which are returned.
+    pub fn raster(&mut self, cmds: &[Cmd], r: &Rect) -> &[u8] {
+        let (sw, sh) = (self.width, self.height);
         let len = (r.w * r.h * 4) as usize;
         let mut buf = std::mem::take(&mut self.scratch);
         buf.clear();
         buf.resize(len, 0);
         let Some(mut scratch) = tiny_skia::PixmapMut::from_bytes(&mut buf, r.w, r.h) else {
             self.scratch = buf;
-            return;
+            return &[];
         };
         let t = Transform::from_translate(-(r.x as f32), -(r.y as f32));
         let touches = |c: &Cmd| c.bounds(sw, sh).iter().any(|b| b.intersects(r));
@@ -241,7 +261,7 @@ impl Canvas {
                     }
                 }
                 Cmd::Circle { x, y, r: rad, rgba } => {
-                    if let Some(p) = PathBuilder::from_circle(*x, *y, *rad) {
+                    if let Some(p) = circle(*x, *y, *rad) {
                         scratch.fill_path(&p, &paint(*rgba), FillRule::Winding, t, None);
                     }
                 }
@@ -257,13 +277,8 @@ impl Canvas {
                 }
             }
         }
-        let (w, row) = (sw as usize, r.w as usize * 4);
-        let dst = self.pixmap.data_mut();
-        for i in 0..r.h as usize {
-            let d = ((r.y as usize + i) * w + r.x as usize) * 4;
-            dst[d..d + row].copy_from_slice(&buf[i * row..(i + 1) * row]);
-        }
         self.scratch = buf;
+        &self.scratch
     }
 }
 
@@ -302,5 +317,45 @@ fn draw_text(fonts: &Fonts, data: &mut [u8], origin: (f32, f32), size_wh: (u32, 
             }
             data[i + 3] = (a * 255.0 + data[i + 3] as f32 * (1.0 - a)).round() as u8;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Drawing a frame in bands gives what drawing it whole gives, but for
+    /// a shade at the edges.
+    #[test]
+    fn bands_match_whole() {
+        let (w, h) = (400, 300);
+        let mut c = Canvas { width: w, height: h, fonts: Fonts { faces: Vec::new() },
+                             cmds: Vec::new(), scratch: Vec::new() };
+        c.rect(10.0, 20.0, 380.0, 250.5, 39.0, [0.1, 0.08, 0.07, 0.6]);
+        c.rect(30.3, 40.0, 100.0, 100.0, 12.0, [0.2, 0.4, 0.9, 1.0]);
+        c.stroke_rect(20.0, 30.0, 360.0, 230.0, 30.0, 3.0, [0.2, 0.4, 0.9, 1.0]);
+        let cmds = std::mem::take(&mut c.cmds);
+        let whole = c.raster(&cmds, &Rect::new(0, 0, w, h)).to_vec();
+        let mut all = Vec::new();
+        for rows in [1, 7, 16, 72] {
+            let mut worst = (0, 0, 0);
+            let mut y = 0;
+            while y < h {
+                let band = Rect::new(0, y, w, rows.min(h - y));
+                let px = c.raster(&cmds, &band).to_vec();
+                for (i, (a, b)) in px.iter().zip(&whole[(y * w * 4) as usize..]).enumerate() {
+                    let d = a.abs_diff(*b);
+                    if d > worst.0 {
+                        worst = (d, (i as u32 / 4) % w, y + (i as u32 / 4) / w);
+                    }
+                }
+                y += band.h;
+            }
+            println!("bands of {rows} rows: largest difference {} at {:?}", worst.0, (worst.1, worst.2));
+            all.push(worst.0);
+        }
+        // A line cut at the edge of a band is rounded a little differently
+        // (a shade at most); a curve cut there used to be off by up to 55.
+        assert!(all.iter().all(|d| *d <= 16), "differences {all:?}");
     }
 }

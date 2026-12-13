@@ -162,6 +162,9 @@ pub struct Keyboard {
     pub last_redraw: Instant,
 }
 
+/// The most pixel bytes drawn and sent at once (see redraw).
+const BAND_BYTES: usize = 1 << 20;
+
 impl Keyboard {
     pub fn new(display: &str, lib_dir: &Path, debug: bool) -> Result<Keyboard, Box<dyn std::error::Error>> {
         let win = Window::open(display)?;
@@ -800,12 +803,11 @@ impl Keyboard {
         // What the window holds must be what drawing the last frame afresh
         // gives.
         let data = self.win.read_back()?;
-        let (w, h) = (self.canvas.pixmap.width(), self.canvas.pixmap.height());
+        let (w, h) = self.canvas.size();
         let full = Rect::new(0, 0, w, h);
         let cmds = self.shown.clone().unwrap_or_default();
-        self.canvas.clear_rect(&full);
-        self.canvas.raster(&cmds, &full);
-        let canvas = self.canvas.pixmap.data();
+        let canvas = self.canvas.raster(&cmds, &full).to_vec();
+        self.canvas.free_scratch();
         // Drawn in parts, anti-aliased edges cut by a part come out a shade
         // different (tiny-skia); left-over or missing pixels differ by more.
         let (mut wrong, mut shade, mut stale) = (0, 0, 0);
@@ -826,7 +828,6 @@ impl Keyboard {
         }
         println!("{} calls on the screen; pixels left over or missing: {stale}; off by more than 24: {wrong}; \
                   a shade off: {shade}", cmds.len());
-        self.shown = None; // the canvas was redrawn whole
         Ok(())
     }
 
@@ -878,7 +879,7 @@ impl Keyboard {
         let wall = start.elapsed().as_secs_f64();
         let (u1, s1) = cpu();
         println!("{n} frames, {mode} on {}x{}, {}: {:.2} ms/frame; keyboard CPU user {:.2} s sys {:.2} s",
-                 self.canvas.pixmap.width(), self.canvas.pixmap.height(),
+                 self.canvas.size().0, self.canvas.size().1,
                  if self.win.uses_shm() { "MIT-SHM" } else { "PutImage" },
                  wall * 1000.0 / n as f64, u1 - u0, s1 - s0);
         Ok(())
@@ -913,7 +914,7 @@ impl Keyboard {
     /// Draw and send the frame to the window: only the rows the keyboard is
     /// on now or was on last time.
     pub fn redraw(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        let (sw, sh) = (self.canvas.pixmap.width(), self.canvas.pixmap.height());
+        let (sw, sh) = self.canvas.size();
         let g = self.geometry();
         self.dirty = false;
         self.last_redraw = Instant::now();
@@ -930,9 +931,14 @@ impl Keyboard {
         }
         let cmds = std::mem::take(&mut self.canvas.cmds);
         // Only what differs from the frame on the screen is drawn again:
-        // where a call went away or a new one comes.
+        // where a call went away or a new one comes. With nothing known on
+        // the screen, the server clears the window and only the calls are
+        // drawn: sending the whole screen would need buffers that size.
         let mut parts: Vec<Rect> = match &self.shown {
-            None => vec![Rect::new(0, 0, sw, sh)],
+            None => {
+                self.win.clear()?;
+                cmds.iter().flat_map(|c| c.bounds(sw, sh)).collect()
+            }
             Some(old) => {
                 let mut matched = vec![false; old.len()];
                 let mut parts = Vec::new();
@@ -965,21 +971,28 @@ impl Keyboard {
                 kept.push(r);
             }
         }
+        // Each part goes in bands of about BAND_BYTES, drawn and sent one
+        // after another in the same scratch pixels and shared segment, so
+        // that neither grows with the size of the keyboard or the screen.
         for r in &kept {
-            self.canvas.raster(&cmds, r);
-        }
-        for r in &kept {
-            self.win.put(&self.canvas.pixmap, r)?;
+            let rows = (BAND_BYTES / (r.w as usize * 4)).max(1) as u32;
+            let mut y = r.y;
+            while y < r.y + r.h {
+                let band = Rect::new(r.x, y, r.w, rows.min(r.y + r.h - y));
+                let pixels = self.canvas.raster(&cmds, &band);
+                self.win.put(pixels, &band)?;
+                y += band.h;
+            }
         }
         self.win.flush();
-        self.shown = Some(cmds);
         // For checking the drawing: the frame as "WIDTH HEIGHT\n" and RGBA.
         if let Some(path) = std::env::var_os("SPLIT_FLICK_DUMP") {
-            let p = &self.canvas.pixmap;
-            let mut out = format!("{} {}\n", p.width(), p.height()).into_bytes();
-            out.extend_from_slice(p.data());
+            let mut out = format!("{sw} {sh}\n").into_bytes();
+            out.extend_from_slice(self.canvas.raster(&cmds, &Rect::new(0, 0, sw, sh)));
+            self.canvas.free_scratch();
             let _ = std::fs::write(path, out);
         }
+        self.shown = Some(cmds);
         Ok(())
     }
 

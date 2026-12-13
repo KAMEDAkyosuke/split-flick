@@ -34,15 +34,6 @@ fn to_bgra(dst: &mut [u8], src: &[u8]) {
 /// Parts smaller than this (bytes) are sent with PutImage.
 const SHM_MIN: u32 = 256 * 1024;
 
-/// r of the pixmap, row after row, as the X server's pixels.
-fn copy_rect(dst: &mut [u8], pixmap: &tiny_skia::Pixmap, r: &Rect) {
-    let (w, row) = (pixmap.width() as usize, r.w as usize * 4);
-    let data = pixmap.data();
-    for (i, y) in (r.y..r.y + r.h).enumerate() {
-        let a = (y as usize * w + r.x as usize) * 4;
-        to_bgra(&mut dst[i * row..(i + 1) * row], &data[a..a + row]);
-    }
-}
 
 pub struct Window {
     conn: RustConnection,
@@ -177,9 +168,16 @@ impl Window {
         Ok(expose)
     }
 
-    /// Copy r into the shared segment (growing it as needed) and have the
-    /// server read it from there. Err: fall back to PutImage.
-    fn put_shm(&mut self, pixmap: &tiny_skia::Pixmap, r: &Rect) -> Result<(), Box<dyn Error>> {
+    /// Clear the whole window to its background (transparent) on the server,
+    /// without sending any pixels.
+    pub fn clear(&self) -> Result<(), Box<dyn Error>> {
+        self.conn.clear_area(false, self.win, 0, 0, 0, 0)?;
+        Ok(())
+    }
+
+    /// Copy the pixels into the shared segment (growing it as needed) and
+    /// have the server read them from there. Err: fall back to PutImage.
+    fn put_shm(&mut self, pixels: &[u8], r: &Rect) -> Result<(), Box<dyn Error>> {
         let len = (r.w * r.h * 4) as usize;
         if self.shm.as_ref().map_or(true, |s| s.len < len) {
             if let Some(old) = self.shm.take() {
@@ -191,7 +189,7 @@ impl Window {
         // SAFETY: the segment holds at least len bytes, and the server is
         // done with the last one (see below).
         let dst = unsafe { std::slice::from_raw_parts_mut(shm.ptr, len) };
-        copy_rect(dst, pixmap, r);
+        to_bgra(dst, pixels);
         self.conn.shm_put_image(self.win, self.gc, r.w as u16, r.h as u16, 0, 0,
                                 r.w as u16, r.h as u16, r.x as i16, r.y as i16, 32,
                                 ImageFormat::Z_PIXMAP.into(), false, shm.seg, 0)?;
@@ -200,13 +198,13 @@ impl Window {
         Ok(())
     }
 
-    /// Copy r of the (premultiplied RGBA) pixmap to the window.
-    pub fn put(&mut self, pixmap: &tiny_skia::Pixmap, r: &Rect) -> Result<(), Box<dyn Error>> {
+    /// Put pixels (premultiplied RGBA, r.w a row) at r of the window.
+    pub fn put(&mut self, pixels: &[u8], r: &Rect) -> Result<(), Box<dyn Error>> {
         // Shared memory pays off for large parts only: each one waits for the
         // server to read it, while small ones (an outline's strips) go faster
         // through the socket.
         if self.use_shm && r.w * r.h * 4 >= SHM_MIN {
-            match self.put_shm(pixmap, r) {
+            match self.put_shm(pixels, r) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     eprintln!("MIT-SHM not usable ({e}); sending pixels with PutImage");
@@ -223,9 +221,9 @@ impl Window {
         let mut y = r.y;
         while y < r.y + r.h {
             let n = rows_per.min(r.y + r.h - y);
-            let part = Rect::new(r.x, y, r.w, n);
+            let a = (y - r.y) as usize * row;
             self.buf.resize(row * n as usize, 0);
-            copy_rect(&mut self.buf, pixmap, &part);
+            to_bgra(&mut self.buf, &pixels[a..a + row * n as usize]);
             self.conn.put_image(ImageFormat::Z_PIXMAP, self.win, self.gc, r.w as u16, n as u16,
                                 r.x as i16, y as i16, 0, 32, &self.buf)?;
             y += n;
